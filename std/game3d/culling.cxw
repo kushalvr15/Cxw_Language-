@@ -1,0 +1,215 @@
+-- CXW 3D Game Engine — Visibility & Occlusion Culling (std.game3d.culling)
+-- Implements "Render & Load Only What the User Can See":
+--   1. Back-face culling
+--   2. Exact 6-plane View Frustum Culling (sphere & AABB positive-vertex test)
+--   3. Distance & Small-Feature screen-pixel coverage culling
+--   4. Software Coarse Depth Occlusion Grid (Hi-Z style occluder/occludee test)
+--   5. PVS (Potentially Visible Set) sector bitmask lookup
+--   6. Per-frame culling telemetry report
+unit std.game3d.culling
+
+use std.game3d.math3d
+use std.game3d.camera
+
+pub const VIS_VISIBLE: i64 = 0
+pub const VIS_FRUSTUM_CULLED: i64 = 1
+pub const VIS_DISTANCE_CULLED: i64 = 2
+pub const VIS_OCCLUDED: i64 = 3
+pub const VIS_PVS_CULLED: i64 = 4
+
+-- ── Back-Face Culling ─────────────────────────────────────────────────────────
+
+pub op is_front_facing(nx: f64, ny: f64, nz: f64, vx: f64, vy: f64, vz: f64) -> bool
+    give math3d.v3_dot(nx, ny, nz, vx, vy, vz) > 0.0
+
+-- ── 6-Plane View Frustum Culling ──────────────────────────────────────────────
+
+pub op frustum_test_sphere(frustum: i64, cx: f64, cy: f64, cz: f64, radius: f64) -> bool
+    var i: i64 = 0
+    loop while i < 6
+        bind b: i64 = i * 4
+        bind d: f64 = rt_load_f64(frustum, b) * cx + rt_load_f64(frustum, b + 1) * cy + rt_load_f64(frustum, b + 2) * cz + rt_load_f64(frustum, b + 3)
+        when d < -radius
+            give false
+        i += 1
+    give true
+
+-- Positive-vertex (p-vertex) AABB-vs-Frustum test — zero false negatives, minimal ALU.
+pub op frustum_test_aabb(frustum: i64, min_x: f64, min_y: f64, min_z: f64, max_x: f64, max_y: f64, max_z: f64) -> bool
+    var i: i64 = 0
+    loop while i < 6
+        bind b: i64 = i * 4
+        bind nx: f64 = rt_load_f64(frustum, b + 0)
+        bind ny: f64 = rt_load_f64(frustum, b + 1)
+        bind nz: f64 = rt_load_f64(frustum, b + 2)
+        bind d: f64 = rt_load_f64(frustum, b + 3)
+        var px: f64 = min_x
+        when nx >= 0.0
+            px = max_x
+        var py: f64 = min_y
+        when ny >= 0.0
+            py = max_y
+        var pz: f64 = min_z
+        when nz >= 0.0
+            pz = max_z
+        when nx * px + ny * py + nz * pz + d < 0.0
+            give false
+        i += 1
+    give true
+
+-- ── Small-Feature Screen-Space Coverage Culling ───────────────────────────────
+
+-- Estimates projected pixel diameter of a bounding sphere on screen.
+pub op screen_coverage_px(radius: f64, dist: f64, fov_y_rad: f64, screen_h_px: f64) -> f64
+    when dist <= 0.01
+        give screen_h_px
+    bind proj_scale: f64 = 1.0 / math3d.tan_f64(fov_y_rad * 0.5)
+    give (radius * proj_scale * screen_h_px) / dist
+
+pub op is_too_small_on_screen(radius: f64, dist: f64, fov_y_rad: f64, screen_h_px: f64, min_px: f64) -> bool
+    give screen_coverage_px(radius, dist, fov_y_rad, screen_h_px) < min_px
+
+-- ── Software Occlusion Depth Grid (Conservative Hi-Z Style) ───────────────────
+-- Header (3 x i64 = 24B): [0]=w, [1]=h, [2]=depth_buf (f64[w*h], initialized to 1.0)
+
+pub op occ_new(grid_w: i64, grid_h: i64) -> i64
+    var w: i64 = grid_w
+    var h: i64 = grid_h
+    when w < 8
+        w = 8
+    when h < 8
+        h = 8
+    bind occ: i64 = rt_heap_alloc(24)
+    bind buf: i64 = math3d.fbuf_new(w * h)
+    rt_store_i64(occ, 0, w)
+    rt_store_i64(occ, 1, h)
+    rt_store_i64(occ, 2, buf)
+    occ_clear(occ)
+    give occ
+
+pub op occ_clear(occ: i64) -> ()
+    bind total: i64 = rt_load_i64(occ, 0) * rt_load_i64(occ, 1)
+    bind buf: i64 = rt_load_i64(occ, 2)
+    var i: i64 = 0
+    loop while i < total
+        rt_store_f64(buf, i, 1.0)
+        i += 1
+
+-- Rasterizes a conservative screen-space rectangle [min_u..max_u, min_v..max_v] at normalized depth [0..1].
+-- Static buildings/walls use their FARTHEST front face depth (smaller is closer to camera).
+pub op occ_write_rect(occ: i64, min_u: f64, min_v: f64, max_u: f64, max_v: f64, depth: f64) -> ()
+    bind w: i64 = rt_load_i64(occ, 0)
+    bind h: i64 = rt_load_i64(occ, 1)
+    bind buf: i64 = rt_load_i64(occ, 2)
+    var x0: i64 = (math3d.saturate(min_u) * ((w - 1) as f64)) as i64
+    var x1: i64 = (math3d.saturate(max_u) * ((w - 1) as f64)) as i64
+    var y0: i64 = (math3d.saturate(min_v) * ((h - 1) as f64)) as i64
+    var y1: i64 = (math3d.saturate(max_v) * ((h - 1) as f64)) as i64
+    var y: i64 = y0
+    loop while y <= y1
+        var x: i64 = x0
+        loop while x <= x1
+            bind idx: i64 = y * w + x
+            when depth < rt_load_f64(buf, idx)
+                rt_store_f64(buf, idx, depth)
+            x += 1
+        y += 1
+
+-- Returns true if the entire projected screen rect lies strictly BEHIND existing occluders.
+pub op occ_is_rect_occluded(occ: i64, min_u: f64, min_v: f64, max_u: f64, max_v: f64, nearest_depth: f64) -> bool
+    bind w: i64 = rt_load_i64(occ, 0)
+    bind h: i64 = rt_load_i64(occ, 1)
+    bind buf: i64 = rt_load_i64(occ, 2)
+    var x0: i64 = (math3d.saturate(min_u) * ((w - 1) as f64)) as i64
+    var x1: i64 = (math3d.saturate(max_u) * ((w - 1) as f64)) as i64
+    var y0: i64 = (math3d.saturate(min_v) * ((h - 1) as f64)) as i64
+    var y1: i64 = (math3d.saturate(max_v) * ((h - 1) as f64)) as i64
+    var y: i64 = y0
+    loop while y <= y1
+        var x: i64 = x0
+        loop while x <= x1
+            when nearest_depth <= rt_load_f64(buf, y * w + x)
+                give false
+            x += 1
+        y += 1
+    give true
+
+-- Projects a bounding sphere into screen space and checks against the coarse occluder grid.
+pub op occ_is_sphere_occluded(occ: i64, cam: i64, cx: f64, cy: f64, cz: f64, radius: f64) -> bool
+    bind tmp: i64 = math3d.vec3_zero()
+    bind inside: bool = camera.cam_project_point(cam, cx, cy, cz, tmp)
+    when !inside
+        math3d.vec3_free(tmp)
+        give false
+    bind su: f64 = rt_load_f64(tmp, 0)
+    bind sv: f64 = rt_load_f64(tmp, 1)
+    bind sz: f64 = rt_load_f64(tmp, 2)
+    math3d.vec3_free(tmp)
+    bind cp: i64 = camera.cam_pos(cam)
+    bind dist: f64 = math3d.v3_dist(rt_load_f64(cp, 0), rt_load_f64(cp, 1), rt_load_f64(cp, 2), cx, cy, cz)
+    when dist <= radius + camera.cam_near(cam)
+        give false
+    bind half_uv: f64 = math3d.clamp_f64(radius / (dist * 2.0 * math3d.tan_f64(camera.cam_fov_rad(cam) * 0.5)), 0.01, 0.45)
+    bind near_z: f64 = math3d.saturate(sz - (radius / (camera.cam_far(cam) - camera.cam_near(cam))))
+    give occ_is_rect_occluded(occ, su - half_uv, sv - half_uv, su + half_uv, sv + half_uv, near_z)
+
+pub op occ_free(occ: i64) -> ()
+    math3d.fbuf_free(rt_load_i64(occ, 2))
+    rt_heap_free(occ)
+
+-- ── PVS (Potentially Visible Set) Sector Bitmask Check ────────────────────────
+
+pub op pvs_sector_visible(sector_mask: i64, target_sector_idx: i64) -> bool
+    when target_sector_idx < 0 or target_sector_idx >= 63
+        give true
+    give ((sector_mask >> target_sector_idx) & 1) == 1
+
+-- ── Visibility Stats Accumulator (5 x i64 = 40B) ──────────────────────────────
+-- [0] total  [1] visible  [2] frustum_culled  [3] distance_culled  [4] occluded
+
+pub op vis_stats_new() -> i64
+    bind s: i64 = rt_heap_alloc(40)
+    vis_stats_reset(s)
+    give s
+
+pub op vis_stats_reset(s: i64) -> ()
+    var i: i64 = 0
+    loop while i < 5
+        rt_store_i64(s, i, 0)
+        i += 1
+
+pub op vis_stats_record(s: i64, verdict: i64) -> ()
+    rt_store_i64(s, 0, rt_load_i64(s, 0) + 1)
+    when verdict == VIS_VISIBLE
+        rt_store_i64(s, 1, rt_load_i64(s, 1) + 1)
+    else when verdict == VIS_FRUSTUM_CULLED
+        rt_store_i64(s, 2, rt_load_i64(s, 2) + 1)
+    else when verdict == VIS_DISTANCE_CULLED
+        rt_store_i64(s, 3, rt_load_i64(s, 3) + 1)
+    else when verdict == VIS_OCCLUDED
+        rt_store_i64(s, 4, rt_load_i64(s, 4) + 1)
+
+pub op vis_stats_cull_pct(s: i64) -> i64
+    bind total: i64 = rt_load_i64(s, 0)
+    when total <= 0
+        give 0
+    bind culled: i64 = total - rt_load_i64(s, 1)
+    give (culled * 100) / total
+
+pub op vis_stats_free(s: i64) -> ()
+    rt_heap_free(s)
+
+-- Combined visibility decision pipeline (fastest rejection tests first!)
+pub op cull_sphere_full(cam: i64, occ: i64, cx: f64, cy: f64, cz: f64, radius: f64) -> i64
+    bind cp: i64 = camera.cam_pos(cam)
+    bind dist: f64 = math3d.v3_dist(rt_load_f64(cp, 0), rt_load_f64(cp, 1), rt_load_f64(cp, 2), cx, cy, cz)
+    when dist - radius > camera.cam_far(cam)
+        give VIS_DISTANCE_CULLED
+    when is_too_small_on_screen(radius, dist, camera.cam_fov_rad(cam), 1080.0, 4.0)
+        give VIS_DISTANCE_CULLED
+    when !frustum_test_sphere(camera.cam_frustum(cam), cx, cy, cz, radius)
+        give VIS_FRUSTUM_CULLED
+    when occ != 0
+        when occ_is_sphere_occluded(occ, cam, cx, cy, cz, radius)
+            give VIS_OCCLUDED
+    give VIS_VISIBLE

@@ -341,6 +341,11 @@ pub fn check_types(resolved: &ResolvedProgram) -> TypeTable {
         ("rt_buf_append_i64", vec![("buf".into(), Ty::Int(IntTy::I64), false), ("len".into(), Ty::Int(IntTy::I64), false), ("val".into(), Ty::Int(IntTy::I64), false)], Ty::Int(IntTy::I64)),
         ("rt_heap_alloc", vec![("bytes".into(), Ty::Int(IntTy::I64), false)], Ty::Int(IntTy::I64)),
         ("rt_heap_free", vec![("ptr".into(), Ty::Int(IntTy::I64), false)], Ty::Unit),
+        ("rt_load_f64", vec![("ptr".into(), Ty::Int(IntTy::I64), false), ("idx".into(), Ty::Int(IntTy::I64), false)], Ty::Float(FloatTy::F64)),
+        ("rt_store_f64", vec![("ptr".into(), Ty::Int(IntTy::I64), false), ("idx".into(), Ty::Int(IntTy::I64), false), ("val".into(), Ty::Float(FloatTy::F64), false)], Ty::Unit),
+        ("rt_f64_sqrt", vec![("x".into(), Ty::Float(FloatTy::F64), false)], Ty::Float(FloatTy::F64)),
+        ("rt_f64_to_bits", vec![("x".into(), Ty::Float(FloatTy::F64), false)], Ty::Int(IntTy::I64)),
+        ("rt_bits_to_f64", vec![("bits".into(), Ty::Int(IntTy::I64), false)], Ty::Float(FloatTy::F64)),
     ] {
         if let Some(sym) = resolved.lookup_builtin(name) {
             checker.fn_sigs.insert(

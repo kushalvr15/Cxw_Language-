@@ -1,0 +1,163 @@
+-- CXW 3D Game Engine — Mobile-First Android & iOS Target Optimizer (std.game3d.mobile_target)
+-- Focuses on Android (Vulkan primary / GLES3 fallback) and iOS (Metal primary):
+--   - Tile-Based Deferred Rendering (TBDR) transient attachment planning
+--   - Dynamic Resolution Scaling (DRS) to lock 60/30 FPS
+--   - Thermal throttling quality governor & battery budget
+--   - ASTC / ETC2 texture format selector
+--   - Build config descriptor export (Gradle/AndroidManifest & iOS Metal hints)
+unit std.game3d.mobile_target
+
+use std.game3d.math3d
+use std.game3d.texture
+use std.collections.byte_buf
+
+pub const PLATFORM_ANDROID_VULKAN: i64 = 0
+pub const PLATFORM_ANDROID_GLES3: i64 = 1
+pub const PLATFORM_IOS_METAL: i64 = 2
+pub const PLATFORM_DESKTOP: i64 = 3
+
+pub const QUAL_ULTRA: i64 = 0
+pub const QUAL_HIGH: i64 = 1
+pub const QUAL_MEDIUM: i64 = 2
+pub const QUAL_LOW: i64 = 3
+pub const QUAL_BATTERY_SAVER: i64 = 4
+
+-- TBDR Attachment Load/Store Ops (Vulkan / Metal)
+pub const OP_LOAD: i64 = 0
+pub const OP_CLEAR: i64 = 1
+pub const OP_DONT_CARE: i64 = 2
+pub const OP_STORE: i64 = 3
+
+-- Mobile Profile header (8 x i64 = 64B):
+--   [0] platform   [1] quality_tier   [2] target_fps   [3] tex_budget_mb
+--   [4] max_dynamic_lights   [5] shadow_cascades   [6] drs_scale_bits (f64)   [7] lod_bias_bits (f64)
+
+pub op mobile_profile_new(platform: i64, ram_gb: i64) -> i64
+    bind p: i64 = rt_heap_alloc(64)
+    var qual: i64 = QUAL_HIGH
+    var fps: i64 = 60
+    var tex_mb: i64 = 384
+    var max_lights: i64 = 8
+    var cascades: i64 = 2
+    when ram_gb <= 3
+        qual = QUAL_LOW
+        fps = 30
+        tex_mb = 192
+        max_lights = 4
+        cascades = 1
+    else when ram_gb <= 4
+        qual = QUAL_MEDIUM
+        fps = 60
+        tex_mb = 256
+        max_lights = 6
+        cascades = 2
+    else when ram_gb >= 8 and platform == PLATFORM_IOS_METAL
+        qual = QUAL_ULTRA
+        fps = 60
+        tex_mb = 512
+        max_lights = 12
+        cascades = 3
+    rt_store_i64(p, 0, platform)
+    rt_store_i64(p, 1, qual)
+    rt_store_i64(p, 2, fps)
+    rt_store_i64(p, 3, tex_mb)
+    rt_store_i64(p, 4, max_lights)
+    rt_store_i64(p, 5, cascades)
+    rt_store_i64(p, 6, rt_f64_to_bits(1.0))
+    rt_store_i64(p, 7, rt_f64_to_bits(1.0))
+    give p
+
+pub op mobile_quality_tier(p: i64) -> i64
+    give rt_load_i64(p, 1)
+
+pub op mobile_target_fps(p: i64) -> i64
+    give rt_load_i64(p, 2)
+
+pub op mobile_drs_scale(p: i64) -> f64
+    give rt_bits_to_f64(rt_load_i64(p, 6))
+
+pub op mobile_lod_bias(p: i64) -> f64
+    give rt_bits_to_f64(rt_load_i64(p, 7))
+
+-- Selects optimal mobile GPU compressed texture format (zero bloat on Android/iOS).
+pub op mobile_pick_tex_format(platform: i64, is_normal_or_hero: bool) -> i64
+    when platform == PLATFORM_IOS_METAL
+        when is_normal_or_hero
+            give texture.TEX_FMT_ASTC_4X4
+        give texture.TEX_FMT_ASTC_6X6
+    when platform == PLATFORM_ANDROID_VULKAN
+        when is_normal_or_hero
+            give texture.TEX_FMT_ASTC_4X4
+        give texture.TEX_FMT_ASTC_8X8
+    when platform == PLATFORM_ANDROID_GLES3
+        give texture.TEX_FMT_ETC2_RGBA8
+    give texture.TEX_FMT_BC7
+
+-- TBDR optimizer: determines RAM bandwidth saved (KB/frame) by keeping depth & MSAA
+-- buffers in on-chip tile SRAM (StoreOp::DontCare) instead of flushing to DRAM.
+pub op mobile_tbdr_saved_kb_per_frame(width: i64, height: i64, msaa_samples: i64, store_op_depth: i64) -> i64
+    var saved_bytes: i64 = 0
+    -- Depth/stencil buffer (4 bytes/pixel * msaa_samples) kept on-chip
+    when store_op_depth == OP_DONT_CARE
+        saved_bytes = saved_bytes + width * height * 4 * msaa_samples
+    -- MSAA color resolve eliminates storing multisampled color back to DRAM
+    when msaa_samples > 1
+        saved_bytes = saved_bytes + width * height * 4 * (msaa_samples - 1)
+    give saved_bytes / 1024
+
+-- Dynamic Resolution Scaling (DRS) + thermal throttling governor.
+-- thermal_level: 0=nominal, 1=fair, 2=serious, 3=critical
+pub op mobile_governor_update(p: i64, last_frame_ms: f64, thermal_level: i64) -> ()
+    bind target_ms: f64 = 1000.0 / (rt_load_i64(p, 2) as f64)
+    var scale: f64 = rt_bits_to_f64(rt_load_i64(p, 6))
+    var bias: f64 = rt_bits_to_f64(rt_load_i64(p, 7))
+    var qual: i64 = rt_load_i64(p, 1)
+
+    when last_frame_ms > target_ms * 1.12
+        scale = math3d.max_f64(0.55, scale - 0.08)
+        bias = math3d.max_f64(0.55, bias - 0.10)
+    else when last_frame_ms < target_ms * 0.80 and thermal_level == 0
+        scale = math3d.min_f64(1.0, scale + 0.04)
+        bias = math3d.min_f64(1.15, bias + 0.05)
+
+    when thermal_level >= 3
+        qual = QUAL_BATTERY_SAVER
+        scale = math3d.min_f64(scale, 0.65)
+        bias = math3d.min_f64(bias, 0.60)
+    else when thermal_level == 2
+        when qual < QUAL_LOW
+            qual = QUAL_LOW
+        scale = math3d.min_f64(scale, 0.78)
+        bias = math3d.min_f64(bias, 0.75)
+    else when thermal_level == 1
+        when qual < QUAL_MEDIUM
+            qual = QUAL_MEDIUM
+
+    rt_store_i64(p, 1, qual)
+    rt_store_i64(p, 6, rt_f64_to_bits(scale))
+    rt_store_i64(p, 7, rt_f64_to_bits(bias))
+
+-- Emits a ready-to-use mobile build target descriptor (Android Vulkan / iOS Metal).
+pub op mobile_export_config(p: i64, app_name: text) -> i64
+    bind b: i64 = byte_buf.sbuf_new(512)
+    bind plat: i64 = rt_load_i64(p, 0)
+    byte_buf.sbuf_append_cstr(b, "[cxw_mobile_target]\napp = \"")
+    byte_buf.sbuf_append_cstr(b, app_name)
+    byte_buf.sbuf_append_cstr(b, "\"\n")
+    when plat == PLATFORM_ANDROID_VULKAN
+        byte_buf.sbuf_append_cstr(b, "os = \"android\"\ngraphics_api = \"vulkan\"\nfallback_api = \"gles3\"\nmin_sdk = 26\ntex_compress = \"astc_4x4/8x8\"\ntbdr_transient_depth = true\n")
+    else when plat == PLATFORM_IOS_METAL
+        byte_buf.sbuf_append_cstr(b, "os = \"ios\"\ngraphics_api = \"metal\"\nmin_ios = \"15.0\"\ntex_compress = \"astc_4x4/6x6\"\ntbdr_memoryless_msaa = true\n")
+    else
+        byte_buf.sbuf_append_cstr(b, "os = \"generic\"\ngraphics_api = \"gles3\"\ntex_compress = \"etc2\"\n")
+    byte_buf.sbuf_append_cstr(b, "target_fps = ")
+    byte_buf.sbuf_append_i64(b, rt_load_i64(p, 2))
+    byte_buf.sbuf_append_cstr(b, "\ntex_budget_mb = ")
+    byte_buf.sbuf_append_i64(b, rt_load_i64(p, 3))
+    byte_buf.sbuf_append_cstr(b, "\nshadow_cascades = ")
+    byte_buf.sbuf_append_i64(b, rt_load_i64(p, 5))
+    byte_buf.sbuf_push_byte(b, 10)
+    give b
+
+pub op mobile_profile_free(p: i64) -> ()
+    rt_heap_free(p)

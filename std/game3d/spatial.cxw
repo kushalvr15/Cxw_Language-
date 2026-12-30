@@ -1,0 +1,173 @@
+-- CXW 3D Game Engine — Spatial Partitioning (std.game3d.spatial)
+-- AABB helpers, Slab Ray-AABB intersection, Uniform 2D Spatial Hash Grid
+-- (O(1) traffic/NPC/pickup lookup), and flat BVH-style bounds queries.
+unit std.game3d.spatial
+
+use std.game3d.math3d
+
+-- ── AABB Utilities (6 x f64: minx, miny, minz, maxx, maxy, maxz) ──────────────
+
+pub op aabb_overlaps(a: i64, b: i64) -> bool
+    bind ax0: f64 = rt_load_f64(a, 0)
+    bind ay0: f64 = rt_load_f64(a, 1)
+    bind az0: f64 = rt_load_f64(a, 2)
+    bind ax1: f64 = rt_load_f64(a, 3)
+    bind ay1: f64 = rt_load_f64(a, 4)
+    bind az1: f64 = rt_load_f64(a, 5)
+    bind bx0: f64 = rt_load_f64(b, 0)
+    bind by0: f64 = rt_load_f64(b, 1)
+    bind bz0: f64 = rt_load_f64(b, 2)
+    bind bx1: f64 = rt_load_f64(b, 3)
+    bind by1: f64 = rt_load_f64(b, 4)
+    bind bz1: f64 = rt_load_f64(b, 5)
+    give ax0 <= bx1 and ax1 >= bx0 and ay0 <= by1 and ay1 >= by0 and az0 <= bz1 and az1 >= bz0
+
+pub op aabb_contains_point(a: i64, x: f64, y: f64, z: f64) -> bool
+    give x >= rt_load_f64(a, 0) and x <= rt_load_f64(a, 3) and y >= rt_load_f64(a, 1) and y <= rt_load_f64(a, 4) and z >= rt_load_f64(a, 2) and z <= rt_load_f64(a, 5)
+
+pub op aabb_surface_area(a: i64) -> f64
+    bind dx: f64 = math3d.max_f64(0.0, rt_load_f64(a, 3) - rt_load_f64(a, 0))
+    bind dy: f64 = math3d.max_f64(0.0, rt_load_f64(a, 4) - rt_load_f64(a, 1))
+    bind dz: f64 = math3d.max_f64(0.0, rt_load_f64(a, 5) - rt_load_f64(a, 2))
+    give 2.0 * (dx * dy + dy * dz + dz * dx)
+
+pub op aabb_merge_into(out: i64, a: i64, b: i64) -> ()
+    rt_store_f64(out, 0, math3d.min_f64(rt_load_f64(a, 0), rt_load_f64(b, 0)))
+    rt_store_f64(out, 1, math3d.min_f64(rt_load_f64(a, 1), rt_load_f64(b, 1)))
+    rt_store_f64(out, 2, math3d.min_f64(rt_load_f64(a, 2), rt_load_f64(b, 2)))
+    rt_store_f64(out, 3, math3d.max_f64(rt_load_f64(a, 3), rt_load_f64(b, 3)))
+    rt_store_f64(out, 4, math3d.max_f64(rt_load_f64(a, 4), rt_load_f64(b, 4)))
+    rt_store_f64(out, 5, math3d.max_f64(rt_load_f64(a, 5), rt_load_f64(b, 5)))
+
+-- Fast slab method Ray-vs-AABB intersection. Returns hit distance t >= 0, or -1.0 on miss.
+pub op ray_aabb_hit(origin: i64, dir: i64, aabb: i64, max_dist: f64) -> f64
+    var tmin: f64 = 0.0
+    var tmax: f64 = max_dist
+    var axis: i64 = 0
+    loop while axis < 3
+        bind o: f64 = rt_load_f64(origin, axis)
+        bind d: f64 = rt_load_f64(dir, axis)
+        bind lo: f64 = rt_load_f64(aabb, axis)
+        bind hi: f64 = rt_load_f64(aabb, axis + 3)
+        when math3d.abs_f64(d) < math3d.eps()
+            when o < lo or o > hi
+                give -1.0
+        else
+            bind inv: f64 = 1.0 / d
+            var t1: f64 = (lo - o) * inv
+            var t2: f64 = (hi - o) * inv
+            when t1 > t2
+                bind tmp: f64 = t1
+                t1 = t2
+                t2 = tmp
+            tmin = math3d.max_f64(tmin, t1)
+            tmax = math3d.min_f64(tmax, t2)
+            when tmin > tmax
+                give -1.0
+        axis += 1
+    give tmin
+
+-- ── Uniform 2D Spatial Hash Grid (XZ Open-World Plane) ────────────────────────
+-- Header (9 x i64 = 72B):
+--   [0] cell_size_bits (f64)  [1] bucket_count (power of 2)
+--   [2] head_ptr (i64[buckets]: -1 = empty)
+--   [3] item_cap  [4] item_count
+--   [5] next_ptr (i64[item_cap])  [6] id_ptr (i64[item_cap])
+--   [7] cx_ptr   (i64[item_cap])  [8] cz_ptr (i64[item_cap])
+
+pub op sgrid_new(cell_size: f64, bucket_count: i64, max_items: i64) -> i64
+    var bc: i64 = 16
+    loop while bc < bucket_count
+        bc = bc * 2
+    var mc: i64 = max_items
+    when mc < 16
+        mc = 16
+    bind g: i64 = rt_heap_alloc(72)
+    bind heads: i64 = rt_heap_alloc(bc * 8)
+    bind nexts: i64 = rt_heap_alloc(mc * 8)
+    bind ids: i64 = rt_heap_alloc(mc * 8)
+    bind cxs: i64 = rt_heap_alloc(mc * 8)
+    bind czs: i64 = rt_heap_alloc(mc * 8)
+    rt_store_i64(g, 0, rt_f64_to_bits(cell_size))
+    rt_store_i64(g, 1, bc)
+    rt_store_i64(g, 2, heads)
+    rt_store_i64(g, 3, mc)
+    rt_store_i64(g, 4, 0)
+    rt_store_i64(g, 5, nexts)
+    rt_store_i64(g, 6, ids)
+    rt_store_i64(g, 7, cxs)
+    rt_store_i64(g, 8, czs)
+    sgrid_clear(g)
+    give g
+
+pub op sgrid_clear(g: i64) -> ()
+    bind bc: i64 = rt_load_i64(g, 1)
+    bind heads: i64 = rt_load_i64(g, 2)
+    var i: i64 = 0
+    loop while i < bc
+        rt_store_i64(heads, i, -1)
+        i += 1
+    rt_store_i64(g, 4, 0)
+
+pub op sgrid_hash_cell(cx: i64, cz: i64, bucket_count: i64) -> i64
+    var h: i64 = cx * 73856093 ^ cz * 19349663
+    when h < 0
+        h = -h
+    give h & (bucket_count - 1)
+
+pub op sgrid_insert(g: i64, entity_id: i64, wx: f64, wz: f64) -> bool
+    bind cnt: i64 = rt_load_i64(g, 4)
+    when cnt >= rt_load_i64(g, 3)
+        give false
+    bind cs: f64 = rt_bits_to_f64(rt_load_i64(g, 0))
+    bind cx: i64 = math3d.floor_f64(wx / cs) as i64
+    bind cz: i64 = math3d.floor_f64(wz / cs) as i64
+    bind bc: i64 = rt_load_i64(g, 1)
+    bind bucket: i64 = sgrid_hash_cell(cx, cz, bc)
+    bind heads: i64 = rt_load_i64(g, 2)
+    bind nexts: i64 = rt_load_i64(g, 5)
+    bind ids: i64 = rt_load_i64(g, 6)
+    bind cxs: i64 = rt_load_i64(g, 7)
+    bind czs: i64 = rt_load_i64(g, 8)
+    rt_store_i64(ids, cnt, entity_id)
+    rt_store_i64(cxs, cnt, cx)
+    rt_store_i64(czs, cnt, cz)
+    rt_store_i64(nexts, cnt, rt_load_i64(heads, bucket))
+    rt_store_i64(heads, bucket, cnt)
+    rt_store_i64(g, 4, cnt + 1)
+    give true
+
+-- Counts entities occupying the exact (2*cell_radius+1)^2 neighborhood around (wx, wz).
+pub op sgrid_query_nearby_count(g: i64, wx: f64, wz: f64, cell_radius: i64) -> i64
+    bind cs: f64 = rt_bits_to_f64(rt_load_i64(g, 0))
+    bind cx0: i64 = math3d.floor_f64(wx / cs) as i64
+    bind cz0: i64 = math3d.floor_f64(wz / cs) as i64
+    bind bc: i64 = rt_load_i64(g, 1)
+    bind heads: i64 = rt_load_i64(g, 2)
+    bind nexts: i64 = rt_load_i64(g, 5)
+    bind cxs: i64 = rt_load_i64(g, 7)
+    bind czs: i64 = rt_load_i64(g, 8)
+    var hits: i64 = 0
+    var dz: i64 = -cell_radius
+    loop while dz <= cell_radius
+        var dx: i64 = -cell_radius
+        loop while dx <= cell_radius
+            bind tx: i64 = cx0 + dx
+            bind tz: i64 = cz0 + dz
+            bind b: i64 = sgrid_hash_cell(tx, tz, bc)
+            var node: i64 = rt_load_i64(heads, b)
+            loop while node >= 0
+                when rt_load_i64(cxs, node) == tx and rt_load_i64(czs, node) == tz
+                    hits += 1
+                node = rt_load_i64(nexts, node)
+            dx += 1
+        dz += 1
+    give hits
+
+pub op sgrid_free(g: i64) -> ()
+    rt_heap_free(rt_load_i64(g, 2))
+    rt_heap_free(rt_load_i64(g, 5))
+    rt_heap_free(rt_load_i64(g, 6))
+    rt_heap_free(rt_load_i64(g, 7))
+    rt_heap_free(rt_load_i64(g, 8))
+    rt_heap_free(g)

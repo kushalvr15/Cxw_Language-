@@ -21,6 +21,11 @@
 .global cxw_rt_buf_append_byte
 .global cxw_rt_buf_append_cstr
 .global cxw_rt_buf_append_i64
+.global cxw_rt_load_f64
+.global cxw_rt_store_f64
+.global cxw_rt_f64_sqrt
+.global cxw_rt_f64_to_bits
+.global cxw_rt_bits_to_f64
 
 # cxw_rt_write_stdout(ptr: *const u8, len: u64) -> i64
 cxw_rt_write_stdout:
@@ -287,6 +292,31 @@ cxw_rt_load_i64:
 # cxw_rt_store_i64(ptr: *mut i64, idx: i64, val: i64) -> void
 cxw_rt_store_i64:
     mov %rdx, (%rdi, %rsi, 8)
+    ret
+
+# cxw_rt_load_f64(ptr: *const f64, idx: i64) -> f64 in %xmm0
+cxw_rt_load_f64:
+    movsd (%rdi, %rsi, 8), %xmm0
+    ret
+
+# cxw_rt_store_f64(ptr: *mut f64, idx: i64, val: f64 in %xmm0) -> void
+cxw_rt_store_f64:
+    movsd %xmm0, (%rdi, %rsi, 8)
+    ret
+
+# cxw_rt_f64_sqrt(x: f64 in %xmm0) -> f64 in %xmm0
+cxw_rt_f64_sqrt:
+    sqrtsd %xmm0, %xmm0
+    ret
+
+# cxw_rt_f64_to_bits(x: f64 in %xmm0) -> i64 in %rax
+cxw_rt_f64_to_bits:
+    movq %xmm0, %rax
+    ret
+
+# cxw_rt_bits_to_f64(bits: i64 in %rdi) -> f64 in %xmm0
+cxw_rt_bits_to_f64:
+    movq %rdi, %xmm0
     ret
 
 # cxw_rt_memcpy(dst: *mut u8, src: *const u8, len: i64) -> void

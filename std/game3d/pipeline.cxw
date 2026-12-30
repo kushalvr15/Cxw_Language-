@@ -1,0 +1,46 @@
+-- CXW 3D Game Engine — Unified Frame Pipeline (std.game3d.pipeline)
+-- Orchestrates the complete modern game engine frame loop:
+--   1. Dirty-flag scene graph transform propagation
+--   2. Visibility culling (distance -> small-feature -> 6-plane frustum -> Hi-Z occlusion)
+--   3. Thermal-aware LOD selection (LOD0..LOD3 / Impostor / Culled)
+--   4. Material state-key draw-call batch sorting
+--   5. Per-frame telemetry report (culled %, draw calls, batches saved)
+unit std.game3d.pipeline
+
+use std.game3d.math3d
+use std.game3d.camera
+use std.game3d.ecs
+use std.game3d.culling
+use std.game3d.lod
+use std.game3d.mobile_target
+
+-- Runs one full visibility + LOD + draw-call batching pass over an ECS world.
+-- Returns the number of sorted GPU draw-call batches emitted.
+pub op pipeline_run_render_pass(world: i64, cam: i64, occ: i64, mobile_prof: i64, batch_q: i64, stats: i64) -> i64
+    ecs.ecs_propagate_transforms(world)
+    culling.vis_stats_reset(stats)
+    lod.batch_queue_clear(batch_q)
+    bind cp: i64 = camera.cam_pos(cam)
+    bind cx: f64 = rt_load_f64(cp, 0)
+    bind cy: f64 = rt_load_f64(cp, 1)
+    bind cz: f64 = rt_load_f64(cp, 2)
+    bind fov: f64 = camera.cam_fov_rad(cam)
+    bind lod_bias: f64 = mobile_target.mobile_lod_bias(mobile_prof)
+    bind count: i64 = ecs.ecs_count(world)
+    var i: i64 = 0
+    loop while i < count
+        when ecs.ecs_has_components(world, i, ecs.CMP_MESH)
+            bind wx: f64 = ecs.ecs_get_world_x(world, i)
+            bind wy: f64 = ecs.ecs_get_world_y(world, i)
+            bind wz: f64 = ecs.ecs_get_world_z(world, i)
+            bind r: f64 = ecs.ecs_get_radius(world, i)
+            bind verdict: i64 = culling.cull_sphere_full(cam, occ, wx, wy, wz, r)
+            culling.vis_stats_record(stats, verdict)
+            when verdict == culling.VIS_VISIBLE
+                bind dist: f64 = math3d.v3_dist(cx, cy, cz, wx, wy, wz)
+                bind lvl: i64 = lod.select_lod(r, dist, fov, lod_bias)
+                when lvl < lod.LOD_CULLED
+                    lod.batch_queue_push(batch_q, ecs.ecs_get_mat(world, i), ecs.ecs_get_mesh(world, i), i, lvl)
+        i += 1
+    lod.batch_queue_sort(batch_q)
+    give lod.batch_queue_draw_calls(batch_q)

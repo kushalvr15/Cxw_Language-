@@ -1,0 +1,153 @@
+-- CXW 3D Game Engine — Procedural Human Character Builder (std.game3d.humanoid)
+-- Builds anatomically proportioned Indian rider/NPC human characters completely
+-- in code: skin with SSS warmth & pore texture, woven cotton shirt / jacket,
+-- denim jeans with sheen, hair/helmet with clearcoat, shoes, and visor!
+unit std.game3d.humanoid
+
+use std.game3d.math3d
+use std.game3d.mesh
+use std.game3d.material
+use std.game3d.texture
+
+-- Humanoid Assembly Header (12 x i64 = 96B):
+--   [0] skin_mesh   [1] shirt_mesh  [2] pants_mesh  [3] shoes_mesh
+--   [4] hair_mesh   [5] helmet_mesh (0 if no helmet)
+--   [6] skin_mat    [7] shirt_mat   [8] pants_mat   [9] helmet_mat
+--  [10] skin_tex   [11] shirt_tex
+
+-- Builds a complete multi-part, PBR-materialized & textured human character (~1.76m tall).
+-- skin_tone: 0 = fair warm, 1 = medium wheatish, 2 = rich golden brown, 3 = deep warm brown
+pub op humanoid_build(skin_tone: i64, shirt_r: f64, shirt_g: f64, shirt_b: f64, with_helmet: bool) -> i64
+    var sr: f64 = 0.72
+    var sg: f64 = 0.50
+    var sb: f64 = 0.36
+    var sr_u8: i64 = 184
+    var sg_u8: i64 = 128
+    var sb_u8: i64 = 92
+    when skin_tone == 0
+        sr = 0.90
+        sg = 0.72
+        sb = 0.58
+        sr_u8 = 230
+        sg_u8 = 184
+        sb_u8 = 148
+    else when skin_tone == 1
+        sr = 0.78
+        sg = 0.56
+        sb = 0.40
+        sr_u8 = 199
+        sg_u8 = 143
+        sb_u8 = 102
+    else when skin_tone == 2
+        sr = 0.62
+        sg = 0.41
+        sb = 0.27
+        sr_u8 = 158
+        sg_u8 = 105
+        sb_u8 = 69
+    else
+        sr = 0.42
+        sg = 0.27
+        sb = 0.18
+        sr_u8 = 107
+        sg_u8 = 69
+        sb_u8 = 46
+
+    -- 1. Skin parts (head, neck, forearms, hands) with realistic SSS material + pore texture
+    bind skin_m: i64 = mesh.mesh_new(192, 512)
+    mesh.mesh_add_sphere(skin_m, 0.0, 1.62, 0.0, 0.115, 10, 8)
+    mesh.mesh_add_cylinder(skin_m, 0.0, 1.48, 0.0, 0.052, 0.10, 8)
+    mesh.mesh_add_cylinder(skin_m, -0.28, 1.12, 0.04, 0.042, 0.26, 8)
+    mesh.mesh_add_cylinder(skin_m, 0.28, 1.12, 0.04, 0.042, 0.26, 8)
+    mesh.mesh_add_sphere(skin_m, -0.28, 0.97, 0.06, 0.040, 6, 5)
+    mesh.mesh_add_sphere(skin_m, 0.28, 0.97, 0.06, 0.040, 6, 5)
+    bind skin_mat: i64 = material.preset_human_skin(sr, sg, sb)
+    bind skin_tex: i64 = texture.tex_gen_human_skin(32, sr_u8, sg_u8, sb_u8, 42 + skin_tone)
+    mesh.mesh_set_material(skin_m, 1)
+
+    -- 2. Shirt / jacket (torso + shoulders + upper arms) with woven cotton PBR sheen
+    bind shirt_m: i64 = mesh.mesh_new(192, 512)
+    mesh.mesh_add_box(shirt_m, 0.0, 1.24, 0.0, 0.40, 0.46, 0.22)
+    mesh.mesh_add_cylinder(shirt_m, -0.25, 1.32, 0.0, 0.060, 0.24, 8)
+    mesh.mesh_add_cylinder(shirt_m, 0.25, 1.32, 0.0, 0.060, 0.24, 8)
+    bind shirt_mat: i64 = material.preset_cotton_shirt(shirt_r, shirt_g, shirt_b)
+    bind shirt_tex: i64 = texture.tex_gen_fabric_weave(32, (shirt_r * 255.0) as i64, (shirt_g * 255.0) as i64, (shirt_b * 255.0) as i64, 99)
+    mesh.mesh_set_material(shirt_m, 2)
+
+    -- 3. Denim jeans (pelvis, thighs, shins)
+    bind pants_m: i64 = mesh.mesh_new(160, 384)
+    mesh.mesh_add_box(pants_m, 0.0, 0.96, 0.0, 0.34, 0.16, 0.20)
+    mesh.mesh_add_cylinder(pants_m, -0.10, 0.70, 0.0, 0.072, 0.42, 8)
+    mesh.mesh_add_cylinder(pants_m, 0.10, 0.70, 0.0, 0.072, 0.42, 8)
+    mesh.mesh_add_cylinder(pants_m, -0.10, 0.30, 0.0, 0.056, 0.42, 8)
+    mesh.mesh_add_cylinder(pants_m, 0.10, 0.30, 0.0, 0.056, 0.42, 8)
+    bind pants_mat: i64 = material.preset_denim_jeans()
+    mesh.mesh_set_material(pants_m, 3)
+
+    -- 4. Shoes
+    bind shoes_m: i64 = mesh.mesh_new(64, 128)
+    mesh.mesh_add_box(shoes_m, -0.10, 0.05, 0.04, 0.10, 0.09, 0.23)
+    mesh.mesh_add_box(shoes_m, 0.10, 0.05, 0.04, 0.10, 0.09, 0.23)
+    mesh.mesh_set_material(shoes_m, 4)
+
+    -- 5. Hair crown
+    bind hair_m: i64 = mesh.mesh_new(64, 128)
+    mesh.mesh_add_sphere(hair_m, 0.0, 1.66, -0.02, 0.118, 8, 6)
+
+    -- 6. Optional glossy motorcycle helmet with clearcoat
+    var helmet_m: i64 = 0
+    var helmet_mat: i64 = 0
+    when with_helmet
+        helmet_m = mesh.mesh_new(128, 256)
+        mesh.mesh_add_sphere(helmet_m, 0.0, 1.63, 0.0, 0.145, 10, 8)
+        mesh.mesh_add_box(helmet_m, 0.0, 1.63, 0.11, 0.16, 0.08, 0.08)
+        helmet_mat = material.preset_helmet_gloss(0.12, 0.14, 0.18)
+
+    bind h: i64 = rt_heap_alloc(96)
+    rt_store_i64(h, 0, skin_m)
+    rt_store_i64(h, 1, shirt_m)
+    rt_store_i64(h, 2, pants_m)
+    rt_store_i64(h, 3, shoes_m)
+    rt_store_i64(h, 4, hair_m)
+    rt_store_i64(h, 5, helmet_m)
+    rt_store_i64(h, 6, skin_mat)
+    rt_store_i64(h, 7, shirt_mat)
+    rt_store_i64(h, 8, pants_mat)
+    rt_store_i64(h, 9, helmet_mat)
+    rt_store_i64(h, 10, skin_tex)
+    rt_store_i64(h, 11, shirt_tex)
+    give h
+
+pub op humanoid_total_tris(h: i64) -> i64
+    var total: i64 = mesh.mesh_tri_count(rt_load_i64(h, 0))
+    total = total + mesh.mesh_tri_count(rt_load_i64(h, 1))
+    total = total + mesh.mesh_tri_count(rt_load_i64(h, 2))
+    total = total + mesh.mesh_tri_count(rt_load_i64(h, 3))
+    total = total + mesh.mesh_tri_count(rt_load_i64(h, 4))
+    bind hm: i64 = rt_load_i64(h, 5)
+    when hm != 0
+        total = total + mesh.mesh_tri_count(hm)
+    give total
+
+pub op humanoid_skin_mat(h: i64) -> i64
+    give rt_load_i64(h, 6)
+
+pub op humanoid_skin_mesh(h: i64) -> i64
+    give rt_load_i64(h, 0)
+
+pub op humanoid_free(h: i64) -> ()
+    mesh.mesh_free(rt_load_i64(h, 0))
+    mesh.mesh_free(rt_load_i64(h, 1))
+    mesh.mesh_free(rt_load_i64(h, 2))
+    mesh.mesh_free(rt_load_i64(h, 3))
+    mesh.mesh_free(rt_load_i64(h, 4))
+    when rt_load_i64(h, 5) != 0
+        mesh.mesh_free(rt_load_i64(h, 5))
+    material.mat_free(rt_load_i64(h, 6))
+    material.mat_free(rt_load_i64(h, 7))
+    material.mat_free(rt_load_i64(h, 8))
+    when rt_load_i64(h, 9) != 0
+        material.mat_free(rt_load_i64(h, 9))
+    texture.tex_free(rt_load_i64(h, 10))
+    texture.tex_free(rt_load_i64(h, 11))
+    rt_heap_free(h)

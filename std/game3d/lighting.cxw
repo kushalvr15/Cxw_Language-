@@ -1,0 +1,232 @@
+-- CXW 3D Game Engine — PBR Lighting & Tone Mapping (std.game3d.lighting)
+-- Real-time Cook-Torrance GGX BRDF, Smith-Schlick shadowing, Fresnel-Schlick,
+-- Burley/SSS wrap lighting for natural human skin, Indian day/golden-hour/night
+-- sun cycle, point & bike headlight spot attenuation, hemisphere IBL ambient,
+-- ACES filmic tone mapping, linear<->sRGB gamma, and mobile CSM cascade splits.
+unit std.game3d.lighting
+
+use std.game3d.math3d
+use std.game3d.material
+
+-- ── Cook-Torrance GGX Microfacet BRDF ─────────────────────────────────────────
+
+pub op distribution_ggx(n_dot_h: f64, roughness: f64) -> f64
+    bind a: f64 = roughness * roughness
+    bind a2: f64 = a * a
+    bind nh2: f64 = n_dot_h * n_dot_h
+    bind denom: f64 = nh2 * (a2 - 1.0) + 1.0
+    give a2 / (math3d.pi() * denom * denom + 0.000001)
+
+pub op geometry_schlick_ggx(n_dot_v: f64, roughness: f64) -> f64
+    bind r: f64 = roughness + 1.0
+    bind k: f64 = (r * r) / 8.0
+    give n_dot_v / (n_dot_v * (1.0 - k) + k + 0.000001)
+
+pub op geometry_smith(n_dot_v: f64, n_dot_l: f64, roughness: f64) -> f64
+    give geometry_schlick_ggx(n_dot_v, roughness) * geometry_schlick_ggx(n_dot_l, roughness)
+
+pub op fresnel_schlick_scalar(cos_theta: f64, f0: f64) -> f64
+    bind x: f64 = math3d.saturate(1.0 - cos_theta)
+    bind x2: f64 = x * x
+    give f0 + (1.0 - f0) * (x2 * x2 * x)
+
+-- Energy-conserving PBR evaluation returning lit RGB in out_rgb (vec3).
+-- Evaluates metallic-roughness + optional clearcoat + human skin SSS wrap + sheen.
+pub op eval_pbr_directional(mat: i64, normal: i64, view_dir: i64, light_dir: i64, light_lum: f64, out_rgb: i64) -> ()
+    bind base_r: f64 = material.mat_f(mat, 0)
+    bind base_g: f64 = material.mat_f(mat, 1)
+    bind base_b: f64 = material.mat_f(mat, 2)
+    bind metallic: f64 = material.mat_f(mat, 4)
+    bind rough: f64 = material.mat_f(mat, 5)
+    bind clearcoat: f64 = material.mat_f(mat, 7)
+    bind cc_rough: f64 = material.mat_f(mat, 8)
+    bind sss: f64 = material.mat_f(mat, 9)
+    bind sheen: f64 = material.mat_f(mat, 10)
+
+    bind raw_nl: f64 = math3d.vec3_dot(normal, light_dir)
+    bind n_dot_l: f64 = math3d.saturate(raw_nl)
+    bind n_dot_v: f64 = math3d.max_f64(math3d.vec3_dot(normal, view_dir), 0.001)
+
+    -- Halfway vector H = normalize(V + L)
+    var hx: f64 = rt_load_f64(view_dir, 0) + rt_load_f64(light_dir, 0)
+    var hy: f64 = rt_load_f64(view_dir, 1) + rt_load_f64(light_dir, 1)
+    var hz: f64 = rt_load_f64(view_dir, 2) + rt_load_f64(light_dir, 2)
+    bind hl: f64 = math3d.v3_len(hx, hy, hz)
+    when hl > math3d.eps()
+        hx = hx / hl
+        hy = hy / hl
+        hz = hz / hl
+    bind n_dot_h: f64 = math3d.saturate(rt_load_f64(normal, 0) * hx + rt_load_f64(normal, 1) * hy + rt_load_f64(normal, 2) * hz)
+    bind v_dot_h: f64 = math3d.saturate(rt_load_f64(view_dir, 0) * hx + rt_load_f64(view_dir, 1) * hy + rt_load_f64(view_dir, 2) * hz)
+
+    -- Fresnel base reflectance F0 = mix(0.04, albedo, metallic)
+    bind f0_r: f64 = math3d.lerp(0.04, base_r, metallic)
+    bind f0_g: f64 = math3d.lerp(0.04, base_g, metallic)
+    bind f0_b: f64 = math3d.lerp(0.04, base_b, metallic)
+    bind fr_r: f64 = fresnel_schlick_scalar(v_dot_h, f0_r)
+    bind fr_g: f64 = fresnel_schlick_scalar(v_dot_h, f0_g)
+    bind fr_b: f64 = fresnel_schlick_scalar(v_dot_h, f0_b)
+
+    bind d: f64 = distribution_ggx(n_dot_h, rough)
+    bind g: f64 = geometry_smith(n_dot_v, n_dot_l, rough)
+    bind spec_denom: f64 = 4.0 * n_dot_v * n_dot_l + 0.0001
+    bind dg: f64 = (d * g) / spec_denom
+    bind spec_r: f64 = dg * fr_r
+    bind spec_g: f64 = dg * fr_g
+    bind spec_b: f64 = dg * fr_b
+
+    -- Diffuse term with energy conservation (kD = (1 - F) * (1 - metallic))
+    bind inv_pi: f64 = 1.0 / math3d.pi()
+    bind kd_r: f64 = (1.0 - fr_r) * (1.0 - metallic)
+    bind kd_g: f64 = (1.0 - fr_g) * (1.0 - metallic)
+    bind kd_b: f64 = (1.0 - fr_b) * (1.0 - metallic)
+    bind diff_r: f64 = kd_r * base_r * inv_pi
+    bind diff_g: f64 = kd_g * base_g * inv_pi
+    bind diff_b: f64 = kd_b * base_b * inv_pi
+
+    -- Optional clearcoat lobe (bike fuel tank & glossy helmets)
+    var cc_spec: f64 = 0.0
+    when clearcoat > 0.0
+        bind cc_d: f64 = distribution_ggx(n_dot_h, cc_rough)
+        bind cc_g: f64 = geometry_smith(n_dot_v, n_dot_l, cc_rough)
+        bind cc_f: f64 = fresnel_schlick_scalar(v_dot_h, 0.04)
+        cc_spec = clearcoat * (cc_d * cc_g * cc_f) / spec_denom
+
+    -- Optional grazing fabric sheen (cotton shirts / denim jeans)
+    var sheen_term: f64 = 0.0
+    when sheen > 0.0
+        bind inv_nv: f64 = 1.0 - n_dot_v
+        sheen_term = sheen * inv_nv * inv_nv * inv_nv * inv_nv * 0.25
+
+    -- Subsurface scattering wrap lighting for realistic warm human skin
+    var sss_r: f64 = 0.0
+    var sss_g: f64 = 0.0
+    var sss_b: f64 = 0.0
+    when sss > 0.0
+        bind wrap: f64 = math3d.saturate((raw_nl + sss * 0.5) / (1.0 + sss * 0.5))
+        bind back: f64 = math3d.max_f64(0.0, wrap - n_dot_l) * sss * light_lum * 0.35
+        sss_r = back * base_r * 1.15
+        sss_g = back * base_g * 0.52
+        sss_b = back * base_b * 0.35
+
+    -- Emissive contribution
+    bind emis_pow: f64 = material.mat_f(mat, 11)
+    bind em_r: f64 = material.mat_f(mat, 12) * emis_pow
+    bind em_g: f64 = material.mat_f(mat, 13) * emis_pow
+    bind em_b: f64 = material.mat_f(mat, 14) * emis_pow
+
+    bind nl_lum: f64 = n_dot_l * light_lum
+    rt_store_f64(out_rgb, 0, (diff_r + spec_r + cc_spec + sheen_term) * nl_lum + sss_r + em_r)
+    rt_store_f64(out_rgb, 1, (diff_g + spec_g + cc_spec + sheen_term) * nl_lum + sss_g + em_g)
+    rt_store_f64(out_rgb, 2, (diff_b + spec_b + cc_spec + sheen_term) * nl_lum + sss_b + em_b)
+
+-- Physically windowed inverse-square point light attenuation
+pub op point_light_attenuation(dist: f64, radius: f64) -> f64
+    when radius <= 0.0 or dist >= radius
+        give 0.0
+    bind ratio: f64 = dist / radius
+    bind r2: f64 = ratio * ratio
+    bind win: f64 = math3d.saturate(1.0 - r2 * r2)
+    give (win * win) / (dist * dist + 1.0)
+
+-- Motorcycle headlight spot cone attenuation
+pub op spot_light_attenuation(cos_angle: f64, inner_cos: f64, outer_cos: f64) -> f64
+    bind denom: f64 = inner_cos - outer_cos
+    when math3d.abs_f64(denom) < math3d.eps()
+        give 0.0
+    give math3d.saturate((cos_angle - outer_cos) / denom)
+
+-- Hemisphere IBL ambient bounce (sky tint above, warm Indian ground bounce below)
+pub op eval_hemisphere_ambient(normal_y: f64, sky_lum: f64, ground_lum: f64) -> f64
+    bind t: f64 = normal_y * 0.5 + 0.5
+    give math3d.lerp(ground_lum, sky_lum, t)
+
+-- Indian daylight/golden-hour/night cycle sun elevation (hour in [0..24))
+-- Writes sun direction vector into out_dir (normalized) and returns intensity.
+pub op eval_day_cycle_sun(hour_24: f64, out_dir: i64) -> f64
+    bind angle: f64 = (hour_24 - 6.0) * math3d.pi() / 12.0
+    bind sy: f64 = math3d.sin_f64(angle)
+    bind sx: f64 = math3d.cos_f64(angle) * 0.85
+    bind sz: f64 = 0.52
+    bind l: f64 = math3d.v3_len(sx, sy, sz)
+    rt_store_f64(out_dir, 0, sx / l)
+    rt_store_f64(out_dir, 1, sy / l)
+    rt_store_f64(out_dir, 2, sz / l)
+    when sy <= 0.0
+        give 0.08
+    give math3d.lerp(0.35, 3.2, math3d.saturate(sy))
+
+-- ── ACES Filmic Tone Mapping & Gamma ──────────────────────────────────────────
+
+pub op tonemap_aces_channel(x: f64) -> f64
+    bind v: f64 = math3d.max_f64(0.0, x)
+    bind num: f64 = v * (2.51 * v + 0.03)
+    bind den: f64 = v * (2.43 * v + 0.59) + 0.14
+    give math3d.saturate(num / den)
+
+pub op linear_to_srgb(x: f64) -> f64
+    bind c: f64 = math3d.saturate(x)
+    when c <= 0.0031308
+        give c * 12.92
+    give 1.055 * math3d.pow_f64(c, 1.0 / 2.4) - 0.055
+
+pub op srgb_to_linear(x: f64) -> f64
+    bind c: f64 = math3d.saturate(x)
+    when c <= 0.04045
+        give c / 12.92
+    give math3d.pow_f64((c + 0.055) / 1.055, 2.4)
+
+-- Practical Split Scheme for Cascaded Shadow Maps (mobile-tuned 2 or 3 cascades)
+pub op csm_split_distance(near_z: f64, far_z: f64, cascade_idx: i64, cascade_count: i64, lambda: f64) -> f64
+    bind p: f64 = (cascade_idx as f64) / (cascade_count as f64)
+    bind log_d: f64 = near_z * math3d.pow_f64(far_z / near_z, p)
+    bind lin_d: f64 = near_z + (far_z - near_z) * p
+    give math3d.lerp(lin_d, log_d, math3d.saturate(lambda))
+
+-- ── Dynamic Light List with Distance Culling (Mobile Max-N Active Lights) ─────
+-- Header (3 x i64 = 24B): [0]=count, [1]=cap, [2]=data_ptr (8 f64 per light: x,y,z,radius,r,g,b,intensity)
+
+pub op light_list_new(capacity: i64) -> i64
+    var max_cap: i64 = capacity
+    when max_cap < 8
+        max_cap = 8
+    bind ll: i64 = rt_heap_alloc(24)
+    rt_store_i64(ll, 0, 0)
+    rt_store_i64(ll, 1, max_cap)
+    rt_store_i64(ll, 2, math3d.fbuf_new(max_cap * 8))
+    give ll
+
+pub op light_list_add_point(ll: i64, x: f64, y: f64, z: f64, radius: f64, intensity: f64) -> i64
+    bind cnt: i64 = rt_load_i64(ll, 0)
+    when cnt >= rt_load_i64(ll, 1)
+        give -1
+    bind d: i64 = rt_load_i64(ll, 2)
+    bind b: i64 = cnt * 8
+    rt_store_f64(d, b + 0, x)
+    rt_store_f64(d, b + 1, y)
+    rt_store_f64(d, b + 2, z)
+    rt_store_f64(d, b + 3, radius)
+    rt_store_f64(d, b + 4, 1.0)
+    rt_store_f64(d, b + 5, 0.94)
+    rt_store_f64(d, b + 6, 0.82)
+    rt_store_f64(d, b + 7, intensity)
+    rt_store_i64(ll, 0, cnt + 1)
+    give cnt
+
+-- Counts lights influencing a point (qx,qy,qz) within sphere radius — skips far lights on mobile.
+pub op light_list_count_visible(ll: i64, qx: f64, qy: f64, qz: f64, obj_radius: f64) -> i64
+    bind cnt: i64 = rt_load_i64(ll, 0)
+    bind d: i64 = rt_load_i64(ll, 2)
+    var hits: i64 = 0
+    var i: i64 = 0
+    loop while i < cnt
+        bind b: i64 = i * 8
+        bind dist: f64 = math3d.v3_dist(qx, qy, qz, rt_load_f64(d, b), rt_load_f64(d, b + 1), rt_load_f64(d, b + 2))
+        when dist <= rt_load_f64(d, b + 3) + obj_radius
+            hits += 1
+        i += 1
+    give hits
+
+pub op light_list_free(ll: i64) -> ()
+    math3d.fbuf_free(rt_load_i64(ll, 2))
+    rt_heap_free(ll)

@@ -1,0 +1,206 @@
+-- CXW 3D Game Engine — ECS & Scene Graph (std.game3d.ecs)
+-- Unity/Unreal-inspired Entity-Component-System with Structure-of-Arrays (SoA)
+-- cache-friendly storage, generational IDs, component bitmasks, dirty-flag
+-- parent-child transform propagation, layers/tags, and object lifecycle states.
+unit std.game3d.ecs
+
+use std.game3d.math3d
+
+-- Component bitmask flags
+pub const CMP_TRANSFORM: i64 = 1
+pub const CMP_MESH: i64 = 2
+pub const CMP_MATERIAL: i64 = 4
+pub const CMP_PHYSICS: i64 = 8
+pub const CMP_LIGHT: i64 = 16
+pub const CMP_CAMERA: i64 = 32
+pub const CMP_COLLIDER: i64 = 64
+pub const CMP_ANIMATOR: i64 = 128
+pub const CMP_AI: i64 = 256
+pub const CMP_UI: i64 = 512
+pub const CMP_AUDIO: i64 = 1024
+pub const CMP_VEHICLE: i64 = 2048
+
+-- World header (12 x i64 = 96B):
+--   [0] cap   [1] count   [2] next_gen
+--   [3] mask_ptr   (i64[cap])
+--   [4] alive_ptr  (u8[cap])
+--   [5] gen_ptr    (i64[cap])
+--   [6] parent_ptr (i64[cap]: -1 = root)
+--   [7] dirty_ptr  (u8[cap])
+--   [8] local_pos  (f64[cap*3])
+--   [9] world_pos  (f64[cap*3])
+--  [10] radius_ptr (f64[cap])
+--  [11] mesh_mat   (i64[cap*2]: mesh_id, mat_id)
+
+pub op ecs_new(capacity: i64) -> i64
+    var max_cap: i64 = capacity
+    when max_cap < 32
+        max_cap = 32
+    bind w: i64 = rt_heap_alloc(96)
+    bind alive: i64 = rt_heap_alloc(max_cap)
+    bind dirty: i64 = rt_heap_alloc(max_cap)
+    var i: i64 = 0
+    loop while i < max_cap
+        rt_store_u8(alive, i, 0)
+        rt_store_u8(dirty, i, 1)
+        i += 1
+    rt_store_i64(w, 0, max_cap)
+    rt_store_i64(w, 1, 0)
+    rt_store_i64(w, 2, 1)
+    rt_store_i64(w, 3, rt_heap_alloc(max_cap * 8))
+    rt_store_i64(w, 4, alive)
+    rt_store_i64(w, 5, rt_heap_alloc(max_cap * 8))
+    bind parents: i64 = rt_heap_alloc(max_cap * 8)
+    i = 0
+    loop while i < max_cap
+        rt_store_i64(parents, i, -1)
+        i += 1
+    rt_store_i64(w, 6, parents)
+    rt_store_i64(w, 7, dirty)
+    rt_store_i64(w, 8, math3d.fbuf_new(max_cap * 3))
+    rt_store_i64(w, 9, math3d.fbuf_new(max_cap * 3))
+    rt_store_i64(w, 10, math3d.fbuf_new(max_cap))
+    rt_store_i64(w, 11, rt_heap_alloc(max_cap * 16))
+    give w
+
+pub op ecs_spawn(w: i64, comp_mask: i64, x: f64, y: f64, z: f64, radius: f64) -> i64
+    bind cnt: i64 = rt_load_i64(w, 1)
+    when cnt >= rt_load_i64(w, 0)
+        give -1
+    bind gen: i64 = rt_load_i64(w, 2)
+    rt_store_i64(w, 2, gen + 1)
+    rt_store_i64(rt_load_i64(w, 3), cnt, comp_mask | CMP_TRANSFORM)
+    rt_store_u8(rt_load_i64(w, 4), cnt, 1)
+    rt_store_i64(rt_load_i64(w, 5), cnt, gen)
+    rt_store_i64(rt_load_i64(w, 6), cnt, -1)
+    rt_store_u8(rt_load_i64(w, 7), cnt, 1)
+    bind lp: i64 = rt_load_i64(w, 8)
+    bind wp: i64 = rt_load_i64(w, 9)
+    bind b3: i64 = cnt * 3
+    rt_store_f64(lp, b3 + 0, x)
+    rt_store_f64(lp, b3 + 1, y)
+    rt_store_f64(lp, b3 + 2, z)
+    rt_store_f64(wp, b3 + 0, x)
+    rt_store_f64(wp, b3 + 1, y)
+    rt_store_f64(wp, b3 + 2, z)
+    rt_store_f64(rt_load_i64(w, 10), cnt, radius)
+    bind mm: i64 = rt_load_i64(w, 11)
+    rt_store_i64(mm, cnt * 2 + 0, 0)
+    rt_store_i64(mm, cnt * 2 + 1, 0)
+    rt_store_i64(w, 1, cnt + 1)
+    give cnt
+
+pub op ecs_count(w: i64) -> i64
+    give rt_load_i64(w, 1)
+
+pub op ecs_is_alive(w: i64, id: i64) -> bool
+    when id < 0 or id >= rt_load_i64(w, 1)
+        give false
+    give rt_load_u8(rt_load_i64(w, 4), id) == 1
+
+pub op ecs_destroy(w: i64, id: i64) -> ()
+    when ecs_is_alive(w, id)
+        rt_store_u8(rt_load_i64(w, 4), id, 0)
+
+pub op ecs_has_components(w: i64, id: i64, mask: i64) -> bool
+    when !ecs_is_alive(w, id)
+        give false
+    give (rt_load_i64(rt_load_i64(w, 3), id) & mask) == mask
+
+pub op ecs_set_parent(w: i64, child: i64, parent: i64) -> ()
+    when child < 0 or child >= rt_load_i64(w, 1) or child == parent
+        give
+    rt_store_i64(rt_load_i64(w, 6), child, parent)
+    rt_store_u8(rt_load_i64(w, 7), child, 1)
+
+pub op ecs_set_local_pos(w: i64, id: i64, x: f64, y: f64, z: f64) -> ()
+    bind lp: i64 = rt_load_i64(w, 8)
+    bind b3: i64 = id * 3
+    rt_store_f64(lp, b3 + 0, x)
+    rt_store_f64(lp, b3 + 1, y)
+    rt_store_f64(lp, b3 + 2, z)
+    rt_store_u8(rt_load_i64(w, 7), id, 1)
+
+pub op ecs_set_mesh_mat(w: i64, id: i64, mesh_id: i64, mat_id: i64) -> ()
+    bind mm: i64 = rt_load_i64(w, 11)
+    rt_store_i64(mm, id * 2 + 0, mesh_id)
+    rt_store_i64(mm, id * 2 + 1, mat_id)
+
+pub op ecs_get_mesh(w: i64, id: i64) -> i64
+    give rt_load_i64(rt_load_i64(w, 11), id * 2 + 0)
+
+pub op ecs_get_mat(w: i64, id: i64) -> i64
+    give rt_load_i64(rt_load_i64(w, 11), id * 2 + 1)
+
+pub op ecs_get_world_x(w: i64, id: i64) -> f64
+    give rt_load_f64(rt_load_i64(w, 9), id * 3 + 0)
+
+pub op ecs_get_world_y(w: i64, id: i64) -> f64
+    give rt_load_f64(rt_load_i64(w, 9), id * 3 + 1)
+
+pub op ecs_get_world_z(w: i64, id: i64) -> f64
+    give rt_load_f64(rt_load_i64(w, 9), id * 3 + 2)
+
+pub op ecs_get_radius(w: i64, id: i64) -> f64
+    give rt_load_f64(rt_load_i64(w, 10), id)
+
+-- Propagates parent->child dirty transforms. Returns count of transforms updated (minimizes CPU).
+pub op ecs_propagate_transforms(w: i64) -> i64
+    bind cnt: i64 = rt_load_i64(w, 1)
+    bind alive: i64 = rt_load_i64(w, 4)
+    bind parents: i64 = rt_load_i64(w, 6)
+    bind dirty: i64 = rt_load_i64(w, 7)
+    bind lp: i64 = rt_load_i64(w, 8)
+    bind wp: i64 = rt_load_i64(w, 9)
+    var updated: i64 = 0
+    var i: i64 = 0
+    loop while i < cnt
+        when rt_load_u8(alive, i) == 1
+            bind p: i64 = rt_load_i64(parents, i)
+            var need: bool = rt_load_u8(dirty, i) == 1
+            when !need
+                when p >= 0
+                    when rt_load_u8(dirty, p) == 1
+                        need = true
+            when need
+                bind b3: i64 = i * 3
+                var wx: f64 = rt_load_f64(lp, b3 + 0)
+                var wy: f64 = rt_load_f64(lp, b3 + 1)
+                var wz: f64 = rt_load_f64(lp, b3 + 2)
+                when p >= 0
+                    bind pb3: i64 = p * 3
+                    wx = wx + rt_load_f64(wp, pb3 + 0)
+                    wy = wy + rt_load_f64(wp, pb3 + 1)
+                    wz = wz + rt_load_f64(wp, pb3 + 2)
+                rt_store_f64(wp, b3 + 0, wx)
+                rt_store_f64(wp, b3 + 1, wy)
+                rt_store_f64(wp, b3 + 2, wz)
+                updated += 1
+        i += 1
+    i = 0
+    loop while i < cnt
+        rt_store_u8(dirty, i, 0)
+        i += 1
+    give updated
+
+pub op ecs_count_matching(w: i64, req_mask: i64) -> i64
+    bind cnt: i64 = rt_load_i64(w, 1)
+    var matches: i64 = 0
+    var i: i64 = 0
+    loop while i < cnt
+        when ecs_has_components(w, i, req_mask)
+            matches += 1
+        i += 1
+    give matches
+
+pub op ecs_free(w: i64) -> ()
+    rt_heap_free(rt_load_i64(w, 3))
+    rt_heap_free(rt_load_i64(w, 4))
+    rt_heap_free(rt_load_i64(w, 5))
+    rt_heap_free(rt_load_i64(w, 6))
+    rt_heap_free(rt_load_i64(w, 7))
+    math3d.fbuf_free(rt_load_i64(w, 8))
+    math3d.fbuf_free(rt_load_i64(w, 9))
+    math3d.fbuf_free(rt_load_i64(w, 10))
+    rt_heap_free(rt_load_i64(w, 11))
+    rt_heap_free(w)

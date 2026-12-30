@@ -320,6 +320,11 @@ impl Resolver {
             "rt_buf_append_i64",
             "rt_heap_alloc",
             "rt_heap_free",
+            "rt_load_f64",
+            "rt_store_f64",
+            "rt_f64_sqrt",
+            "rt_f64_to_bits",
+            "rt_bits_to_f64",
         ] {
             let id = self.alloc_symbol(
                 rt_op.to_string(),

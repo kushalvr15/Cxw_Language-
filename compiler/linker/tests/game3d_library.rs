@@ -1,0 +1,353 @@
+//! End-to-end native ELF64 verification for CXW's `std.game3d` 3D Game Engine library.
+//! Compiles and executes real static x86-64 binaries (zero libc, zero Rust runtime, zero Python)
+//! covering all 20 modules in `std/game3d/`.
+
+use cxw_backend::{emit_assembly, TargetTriple};
+use cxw_diagnostics::{DiagnosticBag, SourceMap};
+use cxw_effects::check_effects;
+use cxw_ir::{lower_to_ir, validate_ir};
+use cxw_linker::{link_artifact, BuildProfile, EmitKind, LinkConfig};
+use cxw_memory::analyze_memory;
+use cxw_optimizer::optimize_module;
+use cxw_parser::parse_source;
+use cxw_resolver::{resolve_modules, ModuleInput};
+use cxw_types::check_types;
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::process::Command;
+
+fn repo_root() -> PathBuf {
+    Path::new(env!("CARGO_MANIFEST_DIR"))
+        .parent()
+        .unwrap()
+        .parent()
+        .unwrap()
+        .to_path_buf()
+}
+
+fn load_game3d_files() -> Vec<(String, String)> {
+    let root = repo_root();
+    let rels = [
+        "std/collections/byte_buf.cxw",
+        "std/game3d/math3d.cxw",
+        "std/game3d/camera.cxw",
+        "std/game3d/mesh.cxw",
+        "std/game3d/texture.cxw",
+        "std/game3d/material.cxw",
+        "std/game3d/lighting.cxw",
+        "std/game3d/culling.cxw",
+        "std/game3d/spatial.cxw",
+        "std/game3d/lod.cxw",
+        "std/game3d/streaming.cxw",
+        "std/game3d/ecs.cxw",
+        "std/game3d/physics.cxw",
+        "std/game3d/animation.cxw",
+        "std/game3d/humanoid.cxw",
+        "std/game3d/vehicle_bike.cxw",
+        "std/game3d/ui.cxw",
+        "std/game3d/audio.cxw",
+        "std/game3d/mobile_target.cxw",
+        "std/game3d/web3d.cxw",
+        "std/game3d/pipeline.cxw",
+    ];
+    rels.iter()
+        .map(|r| {
+            let text = fs::read_to_string(root.join(r))
+                .unwrap_or_else(|e| panic!("failed to read {}: {}", r, e));
+            ((*r).to_string(), text)
+        })
+        .collect()
+}
+
+fn compile_and_run_game3d(name: &str, extra_name: &str, extra_src: &str) -> (i32, String) {
+    let out_dir = std::env::temp_dir().join(format!("cxw_g3d_{}_{}", name, std::process::id()));
+    let _ = fs::remove_dir_all(&out_dir);
+    fs::create_dir_all(&out_dir).unwrap();
+
+    let mut files = load_game3d_files();
+    files.push((extra_name.to_string(), extra_src.to_string()));
+
+    let mut sm = SourceMap::new();
+    let mut diags = DiagnosticBag::new();
+    let mut inputs = Vec::new();
+    for (fname, text) in &files {
+        let id = sm.add(fname.as_str(), text.as_str());
+        let parsed = parse_source(id, text);
+        diags.extend(parsed.diagnostics);
+        inputs.push(ModuleInput {
+            fallback_name: fname.clone(),
+            program: parsed.program,
+        });
+    }
+    let resolved = resolve_modules(inputs);
+    diags.extend(resolved.diagnostics.clone());
+    let types = check_types(&resolved);
+    diags.extend(types.diagnostics.clone());
+    let effects = check_effects(&resolved, &types);
+    diags.extend(effects.diagnostics);
+    let memory = analyze_memory(&resolved, &types);
+    diags.extend(memory.diagnostics);
+    assert!(
+        !diags.has_errors(),
+        "game3d compile errors:\n{}",
+        diags.render_all_human(&sm)
+    );
+
+    let mut ir = lower_to_ir(&resolved, &types);
+    let vdiags = validate_ir(&ir);
+    assert!(!vdiags.has_errors(), "IR validation failed: {:?}", vdiags.items());
+    optimize_module(&mut ir);
+    let cg = emit_assembly(&ir, TargetTriple::LinuxX86_64, false);
+    assert!(!cg.diagnostics.has_errors(), "codegen errors: {:?}", cg.diagnostics.items());
+
+    let bin = out_dir.join(name);
+    let link = link_artifact(&LinkConfig {
+        target: TargetTriple::LinuxX86_64,
+        emit: EmitKind::Exe,
+        profile: BuildProfile::Release,
+        output_path: bin.clone(),
+        work_dir: out_dir.join("work"),
+        runtime_dir: repo_root().join("runtime"),
+        assembly: cg.assembly,
+        has_main: cg.has_main,
+    });
+    assert!(!link.diagnostics.has_errors(), "link failed: {:?}", link.diagnostics.items());
+
+    let out = Command::new(&bin).output().expect("run binary");
+    let _ = fs::remove_dir_all(&out_dir);
+    (
+        out.status.code().unwrap_or(-1),
+        String::from_utf8_lossy(&out.stdout).into_owned(),
+    )
+}
+
+#[test]
+fn game3d_math_pbr_culling_streaming_mobile_and_web_verify_natively() {
+    let driver = r#"
+unit tests.game3d_verify
+
+use std.collections.byte_buf
+use std.game3d.math3d
+use std.game3d.camera
+use std.game3d.mesh
+use std.game3d.texture
+use std.game3d.material
+use std.game3d.lighting
+use std.game3d.culling
+use std.game3d.spatial
+use std.game3d.lod
+use std.game3d.streaming
+use std.game3d.ecs
+use std.game3d.physics
+use std.game3d.animation
+use std.game3d.humanoid
+use std.game3d.vehicle_bike
+use std.game3d.ui
+use std.game3d.audio
+use std.game3d.mobile_target
+use std.game3d.web3d
+use std.game3d.pipeline
+
+op main() -> i32
+    var fails: i32 = 0
+
+    -- 1. Pure SSE2 + polynomial math accuracy
+    bind s: f64 = math3d.sin_f64(math3d.half_pi())
+    bind c: f64 = math3d.cos_f64(0.0)
+    bind sq: f64 = math3d.sqrt_f64(144.0)
+    bind e1: f64 = math3d.exp_f64(1.0)
+    bind l_e: f64 = math3d.ln_f64(e1)
+    bind p_val: f64 = math3d.pow_f64(2.0, 10.0)
+    when math3d.abs_f64(s - 1.0) > 0.0001 or math3d.abs_f64(c - 1.0) > 0.0001 or math3d.abs_f64(sq - 12.0) > 0.0001 or math3d.abs_f64(l_e - 1.0) > 0.001 or math3d.abs_f64(p_val - 1024.0) > 0.5
+        println_text("FAIL math3d")
+        fails += 1
+
+    -- 2. Quaternion rotation (90 deg around +Y maps +X to -Z)
+    bind q: i64 = math3d.quat_identity()
+    math3d.quat_set_axis_angle(q, 0.0, 1.0, 0.0, math3d.half_pi())
+    bind vx: i64 = math3d.vec3_new(1.0, 0.0, 0.0)
+    bind vo: i64 = math3d.vec3_zero()
+    math3d.quat_rotate_vec3_into(vo, q, vx)
+    when math3d.abs_f64(math3d.vec3_x(vo)) > 0.001 or math3d.abs_f64(math3d.vec3_z(vo) + 1.0) > 0.001
+        println_text("FAIL quat_rotate")
+        fails += 1
+    math3d.quat_free(q)
+    math3d.vec3_free(vx)
+    math3d.vec3_free(vo)
+
+    -- 3. Procedural mesh + normal recomputation + OBJ export
+    bind m: i64 = mesh.mesh_new(64, 128)
+    mesh.mesh_add_ramp(m, 0.0, 0.0, 0.0, 4.0, 2.0, 6.0)
+    mesh.mesh_recompute_normals(m)
+    bind obj: i64 = mesh.mesh_export_obj(m, "Ramp")
+    when mesh.mesh_tri_count(m) != 6 or byte_buf.sbuf_len(obj) < 80
+        println_text("FAIL mesh")
+        fails += 1
+    byte_buf.sbuf_free(obj)
+    mesh.mesh_free(m)
+
+    -- 4. Cook-Torrance PBR energy + SSS skin + ACES + sRGB
+    bind skin: i64 = material.preset_human_skin(0.78, 0.56, 0.40)
+    bind nrm: i64 = math3d.vec3_new(0.0, 0.0, 1.0)
+    bind view: i64 = math3d.vec3_new(0.0, 0.0, 1.0)
+    bind lgt: i64 = math3d.vec3_new(0.0, 0.0, 1.0)
+    bind out_rgb: i64 = math3d.vec3_zero()
+    lighting.eval_pbr_directional(skin, nrm, view, lgt, 3.0, out_rgb)
+    bind tm: f64 = lighting.tonemap_aces_channel(math3d.vec3_x(out_rgb))
+    when tm <= 0.1 or tm > 1.0
+        println_text("FAIL pbr")
+        fails += 1
+    material.mat_free(skin)
+    math3d.vec3_free(nrm)
+    math3d.vec3_free(view)
+    math3d.vec3_free(lgt)
+    math3d.vec3_free(out_rgb)
+
+    -- 5. Frustum + Hi-Z occlusion culling
+    bind cam: i64 = camera.cam_new(60.0, 1.6, 0.5, 100.0)
+    camera.cam_set_pos(cam, 0.0, 1.0, 0.0)
+    camera.cam_set_target(cam, 0.0, 1.0, 10.0)
+    camera.cam_update_matrices(cam)
+    bind f_in: bool = culling.frustum_test_sphere(camera.cam_frustum(cam), 0.0, 1.0, 15.0, 1.0)
+    bind f_out: bool = culling.frustum_test_sphere(camera.cam_frustum(cam), 0.0, 1.0, -20.0, 1.0)
+    bind occ: i64 = culling.occ_new(16, 16)
+    culling.occ_write_rect(occ, 0.2, 0.2, 0.8, 0.8, 0.2)
+    bind is_hid: bool = culling.occ_is_rect_occluded(occ, 0.4, 0.4, 0.6, 0.6, 0.5)
+    bind is_vis: bool = culling.occ_is_rect_occluded(occ, 0.4, 0.4, 0.6, 0.6, 0.1)
+    when !f_in or f_out or !is_hid or is_vis
+        println_text("FAIL culling")
+        fails += 1
+    culling.occ_free(occ)
+    camera.cam_free(cam)
+
+    -- 6. Spatial hash grid + Ray-AABB slab
+    bind sg: i64 = spatial.sgrid_new(10.0, 32, 64)
+    spatial.sgrid_insert(sg, 1, 2.0, 2.0)
+    spatial.sgrid_insert(sg, 2, 11.0, 3.0)
+    spatial.sgrid_insert(sg, 3, 200.0, 200.0)
+    when spatial.sgrid_query_nearby_count(sg, 1.0, 1.0, 1) != 2
+        println_text("FAIL spatial_grid")
+        fails += 1
+    spatial.sgrid_free(sg)
+
+    -- 7. Streaming lookahead & object pool reuse
+    bind st_ahead: i64 = streaming.chunk_eval_state(40.0, 0.0, 0.0, 0.0, 30.0, 0.0, 25.0, 50.0)
+    bind pool: i64 = streaming.pool_new(8)
+    bind slot0: i64 = streaming.pool_acquire(pool)
+    bind slot1: i64 = streaming.pool_acquire(pool)
+    streaming.pool_release(pool, slot0)
+    bind slot2: i64 = streaming.pool_acquire(pool)
+    when st_ahead != streaming.CHUNK_ACTIVE or slot2 != slot0 or streaming.pool_active_count(pool) != 2
+        println_text("FAIL streaming_pool")
+        fails += 1
+    streaming.pool_free(pool)
+
+    -- 8. Mobile thermal governor & ASTC selection
+    bind mob: i64 = mobile_target.mobile_profile_new(mobile_target.PLATFORM_IOS_METAL, 6)
+    mobile_target.mobile_governor_update(mob, 24.0, 2)
+    when mobile_target.mobile_drs_scale(mob) >= 1.0 or mobile_target.mobile_pick_tex_format(mobile_target.PLATFORM_IOS_METAL, true) != texture.TEX_FMT_ASTC_4X4
+        println_text("FAIL mobile_target")
+        fails += 1
+    mobile_target.mobile_profile_free(mob)
+
+    -- 9. Web3D binary delta round-trip (only moved entity encoded!)
+    bind p_old: i64 = math3d.fbuf_new(30)
+    bind p_new: i64 = math3d.fbuf_new(30)
+    bind p_dec: i64 = math3d.fbuf_new(30)
+    rt_store_f64(p_new, 6, 12.34)
+    rt_store_f64(p_new, 7, 1.50)
+    rt_store_f64(p_new, 8, -45.67)
+    bind pkt: i64 = web3d.encode_delta_packet(10, p_old, p_new, 0.01)
+    bind applied: i64 = web3d.decode_delta_packet(pkt, p_dec)
+    when applied != 1 or byte_buf.sbuf_len(pkt) != 10 or math3d.abs_f64(rt_load_f64(p_dec, 6) - 12.34) > 0.02 or math3d.abs_f64(rt_load_f64(p_dec, 8) + 45.67) > 0.02
+        println_text("FAIL web3d_delta")
+        fails += 1
+    byte_buf.sbuf_free(pkt)
+    math3d.fbuf_free(p_old)
+    math3d.fbuf_free(p_new)
+    math3d.fbuf_free(p_dec)
+
+    -- 10. UI multi-touch hit-test & Audio Doppler
+    bind hud: i64 = ui.ui_new(2400.0, 1080.0, 16)
+    ui.ui_build_mobile_vehicle_hud(hud, 0.0, 0.0, 0.0, 0.0)
+    bind hit: i64 = ui.ui_hit_test(hud, 2320.0, 960.0)
+    bind dop: f64 = audio.doppler_pitch(30.0, 0.0)
+    when hit != 201 or dop <= 1.05
+        println_text("FAIL ui_audio")
+        fails += 1
+    ui.ui_free(hud)
+
+    -- 11. Physics fixed timestep & ground bounce
+    bind acc: i64 = math3d.fbuf_new(1)
+    bind ticks: i64 = physics.fixed_step_ticks(acc, 0.05, 0.0166667, 4)
+    when ticks != 3
+        println_text("FAIL physics_ticks")
+        fails += 1
+    math3d.fbuf_free(acc)
+
+    -- 12. ECS dirty-flag transform propagation
+    bind w: i64 = ecs.ecs_new(32)
+    bind parent: i64 = ecs.ecs_spawn(w, ecs.CMP_MESH, 10.0, 0.0, 5.0, 1.0)
+    bind child: i64 = ecs.ecs_spawn(w, ecs.CMP_MESH, 0.0, 2.0, 0.0, 0.5)
+    ecs.ecs_set_parent(w, child, parent)
+    ecs.ecs_propagate_transforms(w)
+    when math3d.abs_f64(ecs.ecs_get_world_x(w, child) - 10.0) > 0.001 or math3d.abs_f64(ecs.ecs_get_world_y(w, child) - 2.0) > 0.001
+        println_text("FAIL ecs")
+        fails += 1
+    ecs.ecs_free(w)
+
+    -- 13. Texture procedural gen + LOD hysteresis
+    bind tx: i64 = texture.tex_gen_human_skin(16, 199, 143, 102, 7)
+    bind mip: i64 = texture.tex_gen_mipmap_half(tx)
+    bind l_near: i64 = lod.select_lod(2.0, 5.0, math3d.deg_to_rad(60.0), 1.0)
+    bind l_far: i64 = lod.select_lod(2.0, 180.0, math3d.deg_to_rad(60.0), 1.0)
+    when texture.tex_width(mip) != 8 or l_near != lod.LOD_0_HERO or l_far <= lod.LOD_1_MEDIUM
+        println_text("FAIL tex_lod")
+        fails += 1
+    texture.tex_free(tx)
+    texture.tex_free(mip)
+
+    -- 14. Procedural humanoid, vehicle physics/model, two-bone IK, and unified pipeline
+    bind h_char: i64 = humanoid.humanoid_build(1, 0.8, 0.4, 0.2, true)
+    bind b_mod: i64 = vehicle_bike.bike_model_build(0.8, 0.1, 0.1)
+    bind b_phys: i64 = vehicle_bike.bike_new(vehicle_bike.STYLE_SPORT)
+    var fi: i64 = 0
+    loop while fi < 20
+        vehicle_bike.bike_step(b_phys, 1.0, 0.0, 0.1, 0.5, false, 0.0166667)
+        fi += 1
+    bind ik_buf: i64 = math3d.fbuf_new(2)
+    bind ik_ok: bool = animation.solve_two_bone_ik(0.30, 0.28, 0.44, ik_buf)
+    bind pw: i64 = ecs.ecs_new(32)
+    bind pe0: i64 = ecs.ecs_spawn(pw, ecs.CMP_MESH, 0.0, 1.0, 15.0, 1.5)
+    bind pe1: i64 = ecs.ecs_spawn(pw, ecs.CMP_MESH, 0.0, 1.0, -30.0, 1.5)
+    ecs.ecs_set_mesh_mat(pw, pe0, 1, 1)
+    ecs.ecs_set_mesh_mat(pw, pe1, 1, 1)
+    bind pcam: i64 = camera.cam_new(60.0, 1.6, 0.5, 120.0)
+    camera.cam_set_pos(pcam, 0.0, 1.0, 0.0)
+    camera.cam_set_target(pcam, 0.0, 1.0, 10.0)
+    camera.cam_update_matrices(pcam)
+    bind pmob: i64 = mobile_target.mobile_profile_new(mobile_target.PLATFORM_ANDROID_VULKAN, 6)
+    bind pbq: i64 = lod.batch_queue_new(32)
+    bind pstats: i64 = culling.vis_stats_new()
+    bind pbatches: i64 = pipeline.pipeline_run_render_pass(pw, pcam, 0, pmob, pbq, pstats)
+    when humanoid.humanoid_total_tris(h_char) < 100 or vehicle_bike.bike_model_total_tris(b_mod) < 100 or vehicle_bike.bike_speed_kmh(b_phys) <= 10.0 or !ik_ok or pbatches != 1 or culling.vis_stats_cull_pct(pstats) != 50
+        println_text("FAIL humanoid_vehicle_pipeline")
+        fails += 1
+    culling.vis_stats_free(pstats)
+    lod.batch_queue_free(pbq)
+    mobile_target.mobile_profile_free(pmob)
+    camera.cam_free(pcam)
+    ecs.ecs_free(pw)
+    math3d.fbuf_free(ik_buf)
+    vehicle_bike.bike_free(b_phys)
+    vehicle_bike.bike_model_free(b_mod)
+    humanoid.humanoid_free(h_char)
+
+    when fails == 0
+        println_text("ALL_14_GAME3D_CHECKS_PASS")
+    give fails
+"#;
+    let (ec, stdout) = compile_and_run_game3d("game3d_verify", "tests/game3d_verify.cxw", driver);
+    assert_eq!(ec, 0, "game3d_verify failed with exit {}:\n{}", ec, stdout);
+    assert!(stdout.contains("ALL_14_GAME3D_CHECKS_PASS"), "stdout:\n{}", stdout);
+}

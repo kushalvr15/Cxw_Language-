@@ -1,0 +1,118 @@
+-- CXW 3D Game Engine — Open-World Chunk Streaming & Object Pooling (std.game3d.streaming)
+-- Predictively streams city/road chunks along the player's velocity vector,
+-- unloads far chunks outside the mobile RAM/VRAM budget, time-slices loads
+-- per frame to eliminate hitching, and provides zero-alloc object pooling.
+unit std.game3d.streaming
+
+use std.game3d.math3d
+
+pub const CHUNK_UNLOADED: i64 = 0
+pub const CHUNK_PREFETCH: i64 = 1
+pub const CHUNK_ACTIVE: i64 = 2
+pub const CHUNK_EVICT: i64 = 3
+
+-- Evaluates desired streaming state for a chunk center relative to player + velocity lookahead.
+pub op chunk_eval_state(chunk_cx: f64, chunk_cz: f64, player_x: f64, player_z: f64, vel_x: f64, vel_z: f64, active_radius: f64, prefetch_radius: f64) -> i64
+    -- Bias focus point 1.2s ahead along bike/player velocity so fast riders never hit pop-in!
+    bind focus_x: f64 = player_x + vel_x * 1.2
+    bind focus_z: f64 = player_z + vel_z * 1.2
+    bind dx: f64 = chunk_cx - focus_x
+    bind dz: f64 = chunk_cz - focus_z
+    bind d: f64 = math3d.sqrt_f64(dx * dx + dz * dz)
+    when d <= active_radius
+        give CHUNK_ACTIVE
+    when d <= prefetch_radius
+        give CHUNK_PREFETCH
+    give CHUNK_UNLOADED
+
+-- Streaming Memory Budget Tracker (4 x i64 = 32B):
+--   [0] budget_bytes  [1] used_bytes  [2] frame_load_limit_bytes  [3] loaded_this_frame
+pub op stream_budget_new(budget_mb: i64, per_frame_mb: i64) -> i64
+    bind sb: i64 = rt_heap_alloc(32)
+    rt_store_i64(sb, 0, budget_mb * 1024 * 1024)
+    rt_store_i64(sb, 1, 0)
+    rt_store_i64(sb, 2, per_frame_mb * 1024 * 1024)
+    rt_store_i64(sb, 3, 0)
+    give sb
+
+pub op stream_budget_begin_frame(sb: i64) -> ()
+    rt_store_i64(sb, 3, 0)
+
+pub op stream_budget_try_load(sb: i64, chunk_bytes: i64) -> bool
+    bind budget: i64 = rt_load_i64(sb, 0)
+    bind used: i64 = rt_load_i64(sb, 1)
+    bind limit: i64 = rt_load_i64(sb, 2)
+    bind frame_used: i64 = rt_load_i64(sb, 3)
+    when used + chunk_bytes > budget
+        give false
+    when frame_used + chunk_bytes > limit
+        give false
+    rt_store_i64(sb, 1, used + chunk_bytes)
+    rt_store_i64(sb, 3, frame_used + chunk_bytes)
+    give true
+
+pub op stream_budget_evict(sb: i64, chunk_bytes: i64) -> ()
+    var used: i64 = rt_load_i64(sb, 1) - chunk_bytes
+    when used < 0
+        used = 0
+    rt_store_i64(sb, 1, used)
+
+pub op stream_budget_used_bytes(sb: i64) -> i64
+    give rt_load_i64(sb, 1)
+
+pub op stream_budget_free(sb: i64) -> ()
+    rt_heap_free(sb)
+
+-- ── Zero-Alloc Fixed Object Pool (Sparks, Smoke, Traffic, Projectiles) ────────
+-- Header (4 x i64 = 32B):
+--   [0] capacity  [1] active_count  [2] alive_ptr (u8[cap])  [3] free_stack (i64[cap])
+
+pub op pool_new(capacity: i64) -> i64
+    var max_cap: i64 = capacity
+    when max_cap < 8
+        max_cap = 8
+    bind p: i64 = rt_heap_alloc(32)
+    bind alive: i64 = rt_heap_alloc(max_cap)
+    bind stack: i64 = rt_heap_alloc(max_cap * 8)
+    var i: i64 = 0
+    loop while i < max_cap
+        rt_store_u8(alive, i, 0)
+        rt_store_i64(stack, i, (max_cap - 1) - i)
+        i += 1
+    rt_store_i64(p, 0, max_cap)
+    rt_store_i64(p, 1, 0)
+    rt_store_i64(p, 2, alive)
+    rt_store_i64(p, 3, stack)
+    give p
+
+pub op pool_acquire(p: i64) -> i64
+    bind max_cap: i64 = rt_load_i64(p, 0)
+    bind active: i64 = rt_load_i64(p, 1)
+    when active >= max_cap
+        give -1
+    bind free_top: i64 = (max_cap - 1) - active
+    bind slot: i64 = rt_load_i64(rt_load_i64(p, 3), free_top)
+    rt_store_u8(rt_load_i64(p, 2), slot, 1)
+    rt_store_i64(p, 1, active + 1)
+    give slot
+
+pub op pool_release(p: i64, slot: i64) -> bool
+    bind max_cap: i64 = rt_load_i64(p, 0)
+    when slot < 0 or slot >= max_cap
+        give false
+    bind alive: i64 = rt_load_i64(p, 2)
+    when rt_load_u8(alive, slot) == 0
+        give false
+    bind active: i64 = rt_load_i64(p, 1)
+    rt_store_u8(alive, slot, 0)
+    rt_store_i64(rt_load_i64(p, 3), max_cap - active, slot)
+    rt_store_i64(p, 1, active - 1)
+    give true
+
+pub op pool_active_count(p: i64) -> i64
+    give rt_load_i64(p, 1)
+
+pub op pool_free(p: i64) -> ()
+    rt_heap_free(rt_load_i64(p, 2))
+    rt_heap_free(rt_load_i64(p, 3))
+    rt_heap_free(p)

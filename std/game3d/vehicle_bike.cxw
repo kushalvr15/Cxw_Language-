@@ -1,0 +1,237 @@
+-- CXW 3D Game Engine — Motorcycle Physics & Builder (std.game3d.vehicle_bike)
+-- Complete arcade-sim Indian motorcycle physics (throttle, brake, nitro, 5 gears,
+-- RPM, lean-into-turns, wheelie/stoppie pitch, suspension & jumps) plus
+-- procedural 3D motorcycle model assembly with PBR materials.
+unit std.game3d.vehicle_bike
+
+use std.game3d.math3d
+use std.game3d.mesh
+use std.game3d.material
+use std.game3d.physics
+
+-- Bike state buffer (f64[16]):
+--   0:pos_x  1:pos_y  2:pos_z  3:heading_rad
+--   4:speed_mps  5:vel_y  6:lean_rad  7:pitch_rad (wheelie > 0)
+--   8:rpm  9:nitro_pct (0..100)  10:front_susp  11:rear_susp
+--  12:steer_cur  13:wheel_spin_rad  14:max_speed_mps  15:accel_mps2
+-- Bike int state (i64[4]): [0]=gear(1..5), [1]=grounded(0/1), [2]=brake_light(0/1), [3]=style_id
+
+pub const STYLE_SPORT: i64 = 0
+pub const STYLE_BULLET_CRUISER: i64 = 1
+pub const STYLE_COMMUTER: i64 = 2
+
+pub op bike_new(style_id: i64) -> i64
+    bind b: i64 = rt_heap_alloc(16)
+    bind fp: i64 = math3d.fbuf_new(16)
+    bind ip: i64 = rt_heap_alloc(32)
+    var max_spd: f64 = 48.0
+    var accel: f64 = 14.5
+    when style_id == STYLE_SPORT
+        max_spd = 62.0
+        accel = 18.0
+    else when style_id == STYLE_BULLET_CRUISER
+        max_spd = 42.0
+        accel = 11.5
+    rt_store_f64(fp, 0, 0.0)
+    rt_store_f64(fp, 1, 0.0)
+    rt_store_f64(fp, 2, 0.0)
+    rt_store_f64(fp, 3, 0.0)
+    rt_store_f64(fp, 4, 0.0)
+    rt_store_f64(fp, 5, 0.0)
+    rt_store_f64(fp, 6, 0.0)
+    rt_store_f64(fp, 7, 0.0)
+    rt_store_f64(fp, 8, 1200.0)
+    rt_store_f64(fp, 9, 100.0)
+    rt_store_f64(fp, 10, 0.0)
+    rt_store_f64(fp, 11, 0.0)
+    rt_store_f64(fp, 12, 0.0)
+    rt_store_f64(fp, 13, 0.0)
+    rt_store_f64(fp, 14, max_spd)
+    rt_store_f64(fp, 15, accel)
+    rt_store_i64(ip, 0, 1)
+    rt_store_i64(ip, 1, 1)
+    rt_store_i64(ip, 2, 0)
+    rt_store_i64(ip, 3, style_id)
+    rt_store_i64(b, 0, fp)
+    rt_store_i64(b, 1, ip)
+    give b
+
+pub op bike_f(b: i64, slot: i64) -> f64
+    give rt_load_f64(rt_load_i64(b, 0), slot)
+
+pub op bike_i(b: i64, slot: i64) -> i64
+    give rt_load_i64(rt_load_i64(b, 1), slot)
+
+pub op bike_speed_kmh(b: i64) -> f64
+    give bike_f(b, 4) * 3.6
+
+-- Steps motorcycle physics with controls:
+--   throttle [0..1], brake [0..1], steer [-1..1], wheelie_in [0..1], nitro_on (bool)
+pub op bike_step(b: i64, throttle: f64, brake: f64, steer: f64, wheelie_in: f64, nitro_on: bool, dt: f64) -> ()
+    bind fp: i64 = rt_load_i64(b, 0)
+    bind ip: i64 = rt_load_i64(b, 1)
+    var px: f64 = rt_load_f64(fp, 0)
+    var py: f64 = rt_load_f64(fp, 1)
+    var pz: f64 = rt_load_f64(fp, 2)
+    var heading: f64 = rt_load_f64(fp, 3)
+    var spd: f64 = rt_load_f64(fp, 4)
+    var vy: f64 = rt_load_f64(fp, 5)
+    var lean: f64 = rt_load_f64(fp, 6)
+    var pitch: f64 = rt_load_f64(fp, 7)
+    var nitro: f64 = rt_load_f64(fp, 9)
+    var spin: f64 = rt_load_f64(fp, 13)
+    bind max_spd: f64 = rt_load_f64(fp, 14)
+    bind base_accel: f64 = rt_load_f64(fp, 15)
+    var grounded: bool = rt_load_i64(ip, 1) == 1
+
+    bind thr: f64 = math3d.saturate(throttle)
+    bind brk: f64 = math3d.saturate(brake)
+    bind st: f64 = math3d.clamp_f64(steer, -1.0, 1.0)
+    var boost_mul: f64 = 1.0
+    var top_spd: f64 = max_spd
+    when nitro_on and nitro > 1.0 and thr > 0.1
+        boost_mul = 1.62
+        top_spd = max_spd * 1.32
+        nitro = math3d.max_f64(0.0, nitro - dt * 18.0)
+    else
+        nitro = math3d.min_f64(100.0, nitro + dt * 4.5)
+
+    -- Longitudinal drive, aero drag & braking
+    when grounded
+        spd = spd + thr * base_accel * boost_mul * dt
+        spd = spd - brk * 24.0 * dt
+        bind drag: f64 = 0.004 * spd * spd + 0.35 * spd
+        spd = spd - drag * dt
+        spd = math3d.clamp_f64(spd, -4.0, top_spd)
+
+    -- Speed-sensitive steering yaw + natural motorcycle lean angle
+    bind steer_rate: f64 = math3d.lerp(1.9, 0.72, math3d.saturate(spd / top_spd))
+    when math3d.abs_f64(spd) > 0.4
+        heading = heading + st * steer_rate * dt * math3d.sign_f64(spd)
+    bind target_lean: f64 = -st * math3d.clamp_f64(spd * 0.032, 0.0, 0.62)
+    lean = math3d.damp(lean, target_lean, 9.0, dt)
+
+    -- Wheelie pitch (front wheel lifts cleanly under throttle + wheelie input)
+    var target_pitch: f64 = 0.0
+    when grounded and wheelie_in > 0.05 and spd > 5.0
+        target_pitch = math3d.clamp_f64(wheelie_in * 0.58 * thr, 0.0, 0.65)
+    else when grounded and brk > 0.5 and spd > 6.0
+        target_pitch = -0.14
+    pitch = math3d.damp(pitch, target_pitch, 7.5, dt)
+
+    -- Integrate world position & vertical jump gravity
+    px = px + math3d.sin_f64(heading) * spd * dt
+    pz = pz + math3d.cos_f64(heading) * spd * dt
+    vy = vy + physics.gravity_earth() * dt
+    py = py + vy * dt
+    when py <= 0.0
+        py = 0.0
+        vy = 0.0
+        grounded = true
+    else
+        grounded = false
+
+    -- 5-speed automatic transmission & engine RPM
+    bind ratio: f64 = math3d.saturate(math3d.abs_f64(spd) / max_spd)
+    var gear: i64 = 1 + ((ratio * 4.99) as i64)
+    when gear > 5
+        gear = 5
+    bind gear_min: f64 = ((gear - 1) as f64) / 5.0
+    bind gear_span: f64 = 0.20
+    bind gear_pos: f64 = math3d.saturate((ratio - gear_min) / gear_span)
+    bind rpm: f64 = math3d.lerp(1800.0, 9600.0, gear_pos)
+    spin = spin + (spd / 0.34) * dt
+
+    rt_store_f64(fp, 0, px)
+    rt_store_f64(fp, 1, py)
+    rt_store_f64(fp, 2, pz)
+    rt_store_f64(fp, 3, heading)
+    rt_store_f64(fp, 4, spd)
+    rt_store_f64(fp, 5, vy)
+    rt_store_f64(fp, 6, lean)
+    rt_store_f64(fp, 7, pitch)
+    rt_store_f64(fp, 8, rpm)
+    rt_store_f64(fp, 9, nitro)
+    rt_store_f64(fp, 12, st)
+    rt_store_f64(fp, 13, spin)
+    rt_store_i64(ip, 0, gear)
+    when grounded
+        rt_store_i64(ip, 1, 1)
+    else
+        rt_store_i64(ip, 1, 0)
+    when brk > 0.1
+        rt_store_i64(ip, 2, 1)
+    else
+        rt_store_i64(ip, 2, 0)
+
+pub op bike_jump(b: i64, impulse_vy: f64) -> ()
+    when rt_load_i64(rt_load_i64(b, 1), 1) == 1
+        rt_store_f64(rt_load_i64(b, 0), 5, impulse_vy)
+        rt_store_i64(rt_load_i64(b, 1), 1, 0)
+
+pub op bike_free(b: i64) -> ()
+    math3d.fbuf_free(rt_load_i64(b, 0))
+    rt_heap_free(rt_load_i64(b, 1))
+    rt_heap_free(b)
+
+-- ── Procedural 3D Motorcycle Model Builder ──────────────────────────────────────
+-- Assembly header (8 x i64 = 64B):
+--   [0] body_mesh   [1] chrome_mesh  [2] tires_mesh  [3] lights_mesh
+--   [4] body_mat    [5] chrome_mat   [6] tire_mat    [7] headlight_mat
+
+pub op bike_model_build(paint_r: f64, paint_g: f64, paint_b: f64) -> i64
+    -- Painted fuel tank, fairing & tail cowl (clearcoat metallic PBR)
+    bind body: i64 = mesh.mesh_new(192, 512)
+    mesh.mesh_add_box(body, 0.0, 0.88, 0.15, 0.34, 0.28, 0.62)     -- fuel tank
+    mesh.mesh_add_box(body, 0.0, 0.72, -0.45, 0.28, 0.16, 0.72)    -- seat frame & tail
+    mesh.mesh_add_box(body, 0.0, 0.94, 0.56, 0.26, 0.22, 0.28)     -- front cowl/mask
+    mesh.mesh_add_box(body, 0.0, 0.54, 0.0, 0.24, 0.30, 0.58)      -- engine chassis block
+    bind body_mat: i64 = material.preset_bike_metallic_paint(paint_r, paint_g, paint_b)
+
+    -- Chrome exhaust, front forks & handlebars
+    bind chrome: i64 = mesh.mesh_new(192, 512)
+    mesh.mesh_add_cylinder(chrome, -0.14, 0.64, 0.64, 0.025, 0.68, 8)
+    mesh.mesh_add_cylinder(chrome, 0.14, 0.64, 0.64, 0.025, 0.68, 8)
+    mesh.mesh_add_cylinder(chrome, 0.20, 0.36, -0.42, 0.045, 0.72, 8)
+    mesh.mesh_add_box(chrome, 0.0, 1.04, 0.48, 0.72, 0.04, 0.05)   -- handlebar
+    bind chrome_mat: i64 = material.preset_chrome_metal()
+
+    -- Front & rear torus tires
+    bind tires: i64 = mesh.mesh_new(256, 1024)
+    mesh.mesh_add_wheel_torus(tires, 0.0, 0.34, 0.72, 0.25, 0.09, 14, 8)
+    mesh.mesh_add_wheel_torus(tires, 0.0, 0.34, -0.72, 0.25, 0.10, 14, 8)
+    bind tire_mat: i64 = material.preset_tire_rubber()
+
+    -- Emissive headlight & tail brake light
+    bind lights: i64 = mesh.mesh_new(64, 128)
+    mesh.mesh_add_sphere(lights, 0.0, 0.90, 0.71, 0.08, 8, 6)
+    mesh.mesh_add_box(lights, 0.0, 0.78, -0.82, 0.18, 0.06, 0.04)
+    bind hl_mat: i64 = material.preset_headlight()
+
+    bind bm: i64 = rt_heap_alloc(64)
+    rt_store_i64(bm, 0, body)
+    rt_store_i64(bm, 1, chrome)
+    rt_store_i64(bm, 2, tires)
+    rt_store_i64(bm, 3, lights)
+    rt_store_i64(bm, 4, body_mat)
+    rt_store_i64(bm, 5, chrome_mat)
+    rt_store_i64(bm, 6, tire_mat)
+    rt_store_i64(bm, 7, hl_mat)
+    give bm
+
+pub op bike_model_total_tris(bm: i64) -> i64
+    give mesh.mesh_tri_count(rt_load_i64(bm, 0)) + mesh.mesh_tri_count(rt_load_i64(bm, 1)) + mesh.mesh_tri_count(rt_load_i64(bm, 2)) + mesh.mesh_tri_count(rt_load_i64(bm, 3))
+
+pub op bike_model_body_mesh(bm: i64) -> i64
+    give rt_load_i64(bm, 0)
+
+pub op bike_model_free(bm: i64) -> ()
+    mesh.mesh_free(rt_load_i64(bm, 0))
+    mesh.mesh_free(rt_load_i64(bm, 1))
+    mesh.mesh_free(rt_load_i64(bm, 2))
+    mesh.mesh_free(rt_load_i64(bm, 3))
+    material.mat_free(rt_load_i64(bm, 4))
+    material.mat_free(rt_load_i64(bm, 5))
+    material.mat_free(rt_load_i64(bm, 6))
+    material.mat_free(rt_load_i64(bm, 7))
+    rt_heap_free(bm)

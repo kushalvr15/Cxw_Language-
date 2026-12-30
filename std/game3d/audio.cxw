@@ -1,0 +1,45 @@
+-- CXW 3D Game Engine — 3D Spatial Audio & Engine Synth Math (std.game3d.audio)
+-- Inverse-distance attenuation, stereo panning, Doppler pitch shifting,
+-- motorcycle RPM exhaust frequency mapping, and mobile voice-budget culling.
+unit std.game3d.audio
+
+use std.game3d.math3d
+
+-- Inverse-distance gain attenuation clamped cleanly to [0..1]
+pub op gain_attenuation(dist: f64, ref_dist: f64, max_dist: f64, rolloff: f64) -> f64
+    when dist >= max_dist
+        give 0.0
+    when dist <= ref_dist
+        give 1.0
+    bind denom: f64 = ref_dist + rolloff * (dist - ref_dist)
+    when denom <= math3d.eps()
+        give 0.0
+    give math3d.saturate(ref_dist / denom)
+
+-- Equal-power stereo pan gain from dot(dir_to_source, listener_right) in [-1..1]
+-- out_lr (f64[2]): [0]=left_gain, [1]=right_gain
+pub op stereo_pan_gains(right_dot: f64, out_lr: i64) -> ()
+    bind t: f64 = math3d.saturate(right_dot * 0.5 + 0.5)
+    bind angle: f64 = t * math3d.half_pi()
+    rt_store_f64(out_lr, 0, math3d.cos_f64(angle))
+    rt_store_f64(out_lr, 1, math3d.sin_f64(angle))
+
+-- Doppler pitch multiplier for passing vehicles (speed of sound = 343 m/s)
+pub op doppler_pitch(src_speed_toward: f64, listener_speed_toward: f64) -> f64
+    bind c: f64 = 343.0
+    bind num: f64 = math3d.max_f64(1.0, c + listener_speed_toward)
+    bind den: f64 = math3d.max_f64(1.0, c - src_speed_toward)
+    give math3d.clamp_f64(num / den, 0.5, 2.0)
+
+-- Maps motorcycle engine RPM (1000..10000) to firing fundamental frequency (Hz)
+-- for 1-cylinder (Bullet thump) or 4-cylinder (Sport bike scream)
+pub op bike_engine_freq_hz(rpm: f64, cylinders: i64) -> f64
+    var cyl: f64 = cylinders as f64
+    when cyl < 1.0
+        cyl = 1.0
+    -- 4-stroke engine fires every 2 revolutions
+    give (math3d.max_f64(800.0, rpm) / 120.0) * cyl
+
+-- Mobile voice culling: returns true if sound source is audible enough to mix
+pub op should_play_voice(gain: f64, min_threshold: f64) -> bool
+    give gain >= min_threshold

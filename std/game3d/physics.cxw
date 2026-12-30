@@ -1,0 +1,77 @@
+-- CXW 3D Game Engine — Physics & Collision Engine (std.game3d.physics)
+-- Fixed-timestep accumulator (prevents spiral of death), gravity, drag,
+-- spring-damper suspension, sphere/ground/capsule collision & restitution,
+-- and sleeping body threshold (saves CPU & battery on Android/iOS).
+unit std.game3d.physics
+
+use std.game3d.math3d
+
+pub op gravity_earth() -> f64
+    give -9.81
+
+-- Fixed-timestep accumulator: returns number of physics substeps to execute this frame.
+-- out_state (f64[1]): running accumulator balance.
+pub op fixed_step_ticks(out_acc: i64, frame_dt: f64, fixed_dt: f64, max_substeps: i64) -> i64
+    bind clamped_dt: f64 = math3d.clamp_f64(frame_dt, 0.0, 0.1)
+    var acc: f64 = rt_load_f64(out_acc, 0) + clamped_dt
+    var ticks: i64 = 0
+    loop while acc + 0.000001 >= fixed_dt and ticks < max_substeps
+        acc = math3d.max_f64(0.0, acc - fixed_dt)
+        ticks += 1
+    rt_store_f64(out_acc, 0, acc)
+    give ticks
+
+-- Spring-damper suspension force (F = -k * compression - c * velocity)
+pub op suspension_force(compression: f64, rel_vel: f64, stiffness_k: f64, damping_c: f64) -> f64
+    when compression <= 0.0
+        give 0.0
+    give math3d.max_f64(0.0, stiffness_k * compression - damping_c * rel_vel)
+
+-- Sphere-vs-sphere overlap check returning penetration depth (>0 if colliding)
+pub op sphere_penetration(ax: f64, ay: f64, az: f64, ar: f64, bx: f64, by: f64, bz: f64, br: f64) -> f64
+    bind dist: f64 = math3d.v3_dist(ax, ay, az, bx, by, bz)
+    give (ar + br) - dist
+
+-- Ground plane collision with restitution bounce & Coulomb friction
+-- body (f64[6]): px, py, pz, vx, vy, vz
+pub op body_step_gravity_ground(body: i64, radius: f64, ground_y: f64, restitution: f64, friction: f64, dt: f64) -> bool
+    var px: f64 = rt_load_f64(body, 0)
+    var py: f64 = rt_load_f64(body, 1)
+    var pz: f64 = rt_load_f64(body, 2)
+    var vx: f64 = rt_load_f64(body, 3)
+    var vy: f64 = rt_load_f64(body, 4)
+    var vz: f64 = rt_load_f64(body, 5)
+    -- Sleep optimization: skip tiny resting velocities to save mobile CPU
+    when math3d.abs_f64(py - (ground_y + radius)) < 0.005 and math3d.v3_len_sq(vx, vy, vz) < 0.0004
+        give false
+    vy = vy + gravity_earth() * dt
+    px = px + vx * dt
+    py = py + vy * dt
+    pz = pz + vz * dt
+    var hit_ground: bool = false
+    when py - radius < ground_y
+        py = ground_y + radius
+        when vy < 0.0
+            vy = -vy * math3d.saturate(restitution)
+            when math3d.abs_f64(vy) < 0.15
+                vy = 0.0
+        bind drag: f64 = math3d.saturate(1.0 - friction * dt)
+        vx = vx * drag
+        vz = vz * drag
+        hit_ground = true
+    rt_store_f64(body, 0, px)
+    rt_store_f64(body, 1, py)
+    rt_store_f64(body, 2, pz)
+    rt_store_f64(body, 3, vx)
+    rt_store_f64(body, 4, vy)
+    rt_store_f64(body, 5, vz)
+    give hit_ground
+
+-- 1D elastic/inelastic impulse scalar for colliding rigid bodies
+pub op compute_impulse(rel_vn: f64, inv_mass_a: f64, inv_mass_b: f64, restitution: f64) -> f64
+    when rel_vn > 0.0
+        give 0.0
+    bind denom: f64 = inv_mass_a + inv_mass_b
+    when denom <= math3d.eps()
+        give 0.0
+    give -(1.0 + math3d.saturate(restitution)) * rel_vn / denom

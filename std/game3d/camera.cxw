@@ -1,0 +1,201 @@
+-- CXW 3D Game Engine — Camera & Frustum Plane Extractor (std.game3d.camera)
+-- Supports third-person spring-arm chase cam (bike/character), cockpit FPS cam,
+-- orbit cam, view/proj/view-proj matrices, screen projection, and exact
+-- Gribb/Hartmann 6-plane frustum extraction for visibility culling.
+unit std.game3d.camera
+
+use std.game3d.math3d
+
+-- Camera layout (header: 6 x i64 = 48 bytes)
+--   [0] pos (vec3)
+--   [1] target (vec3)
+--   [2] up (vec3)
+--   [3] view (mat4)
+--   [4] proj (mat4)
+--   [5] view_proj (mat4)
+--   [6] params (f64[8]): fov_y_rad, aspect, near_z, far_z, yaw, pitch, shake_amp, shake_phase
+--   [7] frustum (f64[24]): 6 planes (left, right, bottom, top, near, far), each [nx, ny, nz, d]
+
+pub op cam_new(fov_deg: f64, aspect: f64, near_z: f64, far_z: f64) -> i64
+    bind c: i64 = rt_heap_alloc(64)
+    bind pos: i64 = math3d.vec3_new(0.0, 2.5, -6.0)
+    bind tgt: i64 = math3d.vec3_new(0.0, 1.2, 0.0)
+    bind up: i64 = math3d.vec3_new(0.0, 1.0, 0.0)
+    bind view: i64 = math3d.mat4_new()
+    bind proj: i64 = math3d.mat4_new()
+    bind vp: i64 = math3d.mat4_new()
+    bind params: i64 = math3d.fbuf_new(8)
+    bind frustum: i64 = math3d.fbuf_new(24)
+    rt_store_f64(params, 0, math3d.deg_to_rad(fov_deg))
+    rt_store_f64(params, 1, aspect)
+    rt_store_f64(params, 2, near_z)
+    rt_store_f64(params, 3, far_z)
+    rt_store_f64(params, 4, 0.0)
+    rt_store_f64(params, 5, 0.0)
+    rt_store_f64(params, 6, 0.0)
+    rt_store_f64(params, 7, 0.0)
+    rt_store_i64(c, 0, pos)
+    rt_store_i64(c, 1, tgt)
+    rt_store_i64(c, 2, up)
+    rt_store_i64(c, 3, view)
+    rt_store_i64(c, 4, proj)
+    rt_store_i64(c, 5, vp)
+    rt_store_i64(c, 6, params)
+    rt_store_i64(c, 7, frustum)
+    cam_update_matrices(c)
+    give c
+
+pub op cam_pos(c: i64) -> i64
+    give rt_load_i64(c, 0)
+
+pub op cam_target(c: i64) -> i64
+    give rt_load_i64(c, 1)
+
+pub op cam_view_proj(c: i64) -> i64
+    give rt_load_i64(c, 5)
+
+pub op cam_frustum(c: i64) -> i64
+    give rt_load_i64(c, 7)
+
+pub op cam_fov_rad(c: i64) -> f64
+    give rt_load_f64(rt_load_i64(c, 6), 0)
+
+pub op cam_near(c: i64) -> f64
+    give rt_load_f64(rt_load_i64(c, 6), 2)
+
+pub op cam_far(c: i64) -> f64
+    give rt_load_f64(rt_load_i64(c, 6), 3)
+
+pub op cam_set_pos(c: i64, x: f64, y: f64, z: f64) -> ()
+    math3d.vec3_set(rt_load_i64(c, 0), x, y, z)
+
+pub op cam_set_target(c: i64, x: f64, y: f64, z: f64) -> ()
+    math3d.vec3_set(rt_load_i64(c, 1), x, y, z)
+
+pub op cam_set_fov_deg(c: i64, fov_deg: f64) -> ()
+    rt_store_f64(rt_load_i64(c, 6), 0, math3d.deg_to_rad(math3d.clamp_f64(fov_deg, 25.0, 115.0)))
+
+pub op cam_add_shake(c: i64, amp: f64) -> ()
+    bind p: i64 = rt_load_i64(c, 6)
+    rt_store_f64(p, 6, math3d.min_f64(1.0, rt_load_f64(p, 6) + amp))
+
+-- Dynamic speed-FOV chase camera for motorcycle riding (smooth spring-arm follow)
+pub op cam_follow_chase(c: i64, subj_x: f64, subj_y: f64, subj_z: f64, heading_rad: f64, speed_mps: f64, dt: f64) -> ()
+    bind dist: f64 = 5.2 + math3d.clamp_f64(speed_mps * 0.04, 0.0, 2.5)
+    bind height: f64 = 2.15 + math3d.clamp_f64(speed_mps * 0.008, 0.0, 0.5)
+    bind goal_x: f64 = subj_x - math3d.sin_f64(heading_rad) * dist
+    bind goal_y: f64 = subj_y + height
+    bind goal_z: f64 = subj_z - math3d.cos_f64(heading_rad) * dist
+    bind pos: i64 = rt_load_i64(c, 0)
+    bind cur_x: f64 = math3d.damp(rt_load_f64(pos, 0), goal_x, 8.0, dt)
+    bind cur_y: f64 = math3d.damp(rt_load_f64(pos, 1), goal_y, 7.0, dt)
+    bind cur_z: f64 = math3d.damp(rt_load_f64(pos, 2), goal_z, 8.0, dt)
+    bind p: i64 = rt_load_i64(c, 6)
+    var shake: f64 = rt_load_f64(p, 6)
+    var phase: f64 = rt_load_f64(p, 7) + dt * 42.0
+    bind off_x: f64 = math3d.sin_f64(phase) * shake * 0.12
+    bind off_y: f64 = math3d.cos_f64(phase * 1.37) * shake * 0.08
+    shake = math3d.max_f64(0.0, shake - dt * 2.5)
+    rt_store_f64(p, 6, shake)
+    rt_store_f64(p, 7, phase)
+    math3d.vec3_set(pos, cur_x + off_x, cur_y + off_y, cur_z)
+    math3d.vec3_set(rt_load_i64(c, 1), subj_x + math3d.sin_f64(heading_rad) * 3.0, subj_y + 1.15, subj_z + math3d.cos_f64(heading_rad) * 3.0)
+    -- Speed-reactive FOV boost (Unreal/Unity arcade racing feel)
+    bind target_fov: f64 = 62.0 + math3d.clamp_f64(speed_mps * 0.55, 0.0, 24.0)
+    bind cur_fov: f64 = math3d.damp(math3d.rad_to_deg(rt_load_f64(p, 0)), target_fov, 4.5, dt)
+    cam_set_fov_deg(c, cur_fov)
+    cam_update_matrices(c)
+
+-- First-person rider cockpit camera
+pub op cam_follow_cockpit(c: i64, eye_x: f64, eye_y: f64, eye_z: f64, heading_rad: f64, pitch_rad: f64) -> ()
+    math3d.vec3_set(rt_load_i64(c, 0), eye_x, eye_y, eye_z)
+    bind cp: f64 = math3d.cos_f64(pitch_rad)
+    bind fx: f64 = math3d.sin_f64(heading_rad) * cp
+    bind fy: f64 = math3d.sin_f64(pitch_rad)
+    bind fz: f64 = math3d.cos_f64(heading_rad) * cp
+    math3d.vec3_set(rt_load_i64(c, 1), eye_x + fx * 10.0, eye_y + fy * 10.0, eye_z + fz * 10.0)
+    cam_update_matrices(c)
+
+op store_norm_plane(frustum: i64, idx: i64, nx: f64, ny: f64, nz: f64, d: f64) -> ()
+    bind base: i64 = idx * 4
+    bind l: f64 = math3d.v3_len(nx, ny, nz)
+    when l > math3d.eps()
+        bind inv: f64 = 1.0 / l
+        rt_store_f64(frustum, base + 0, nx * inv)
+        rt_store_f64(frustum, base + 1, ny * inv)
+        rt_store_f64(frustum, base + 2, nz * inv)
+        rt_store_f64(frustum, base + 3, d * inv)
+    else
+        rt_store_f64(frustum, base + 0, 0.0)
+        rt_store_f64(frustum, base + 1, 1.0)
+        rt_store_f64(frustum, base + 2, 0.0)
+        rt_store_f64(frustum, base + 3, 0.0)
+
+-- Rebuilds View, Projection, ViewProj matrices and extracts 6 normalized frustum planes
+pub op cam_update_matrices(c: i64) -> ()
+    bind pos: i64 = rt_load_i64(c, 0)
+    bind tgt: i64 = rt_load_i64(c, 1)
+    bind up: i64 = rt_load_i64(c, 2)
+    bind view: i64 = rt_load_i64(c, 3)
+    bind proj: i64 = rt_load_i64(c, 4)
+    bind vp: i64 = rt_load_i64(c, 5)
+    bind p: i64 = rt_load_i64(c, 6)
+    bind frustum: i64 = rt_load_i64(c, 7)
+    math3d.mat4_set_look_at(view, pos, tgt, up)
+    math3d.mat4_set_perspective(proj, rt_load_f64(p, 0), rt_load_f64(p, 1), rt_load_f64(p, 2), rt_load_f64(p, 3))
+    math3d.mat4_mul_into(vp, proj, view)
+
+    -- Gribb/Hartmann plane extraction from column-major VP (row r = vp[r], vp[4+r], vp[8+r], vp[12+r])
+    bind r0x: f64 = rt_load_f64(vp, 0)
+    bind r0y: f64 = rt_load_f64(vp, 4)
+    bind r0z: f64 = rt_load_f64(vp, 8)
+    bind r0w: f64 = rt_load_f64(vp, 12)
+    bind r1x: f64 = rt_load_f64(vp, 1)
+    bind r1y: f64 = rt_load_f64(vp, 5)
+    bind r1z: f64 = rt_load_f64(vp, 9)
+    bind r1w: f64 = rt_load_f64(vp, 13)
+    bind r2x: f64 = rt_load_f64(vp, 2)
+    bind r2y: f64 = rt_load_f64(vp, 6)
+    bind r2z: f64 = rt_load_f64(vp, 10)
+    bind r2w: f64 = rt_load_f64(vp, 14)
+    bind r3x: f64 = rt_load_f64(vp, 3)
+    bind r3y: f64 = rt_load_f64(vp, 7)
+    bind r3z: f64 = rt_load_f64(vp, 11)
+    bind r3w: f64 = rt_load_f64(vp, 15)
+
+    store_norm_plane(frustum, 0, r3x + r0x, r3y + r0y, r3z + r0z, r3w + r0w)  -- left
+    store_norm_plane(frustum, 1, r3x - r0x, r3y - r0y, r3z - r0z, r3w - r0w)  -- right
+    store_norm_plane(frustum, 2, r3x + r1x, r3y + r1y, r3z + r1z, r3w + r1w)  -- bottom
+    store_norm_plane(frustum, 3, r3x - r1x, r3y - r1y, r3z - r1z, r3w - r1w)  -- top
+    store_norm_plane(frustum, 4, r3x + r2x, r3y + r2y, r3z + r2z, r3w + r2w)  -- near
+    store_norm_plane(frustum, 5, r3x - r2x, r3y - r2y, r3z - r2z, r3w - r2w)  -- far
+
+-- Projects world point (wx, wy, wz) into normalized screen coordinates [0..1] stored in out vec3 (sx, sy, depth).
+-- Returns true if point is in front of camera and inside NDC clip box.
+pub op cam_project_point(c: i64, wx: f64, wy: f64, wz: f64, out_ndc: i64) -> bool
+    bind vp: i64 = rt_load_i64(c, 5)
+    bind cx: f64 = rt_load_f64(vp, 0) * wx + rt_load_f64(vp, 4) * wy + rt_load_f64(vp, 8) * wz + rt_load_f64(vp, 12)
+    bind cy: f64 = rt_load_f64(vp, 1) * wx + rt_load_f64(vp, 5) * wy + rt_load_f64(vp, 9) * wz + rt_load_f64(vp, 13)
+    bind cz: f64 = rt_load_f64(vp, 2) * wx + rt_load_f64(vp, 6) * wy + rt_load_f64(vp, 10) * wz + rt_load_f64(vp, 14)
+    bind cw: f64 = rt_load_f64(vp, 3) * wx + rt_load_f64(vp, 7) * wy + rt_load_f64(vp, 11) * wz + rt_load_f64(vp, 15)
+    when cw <= 0.0001
+        give false
+    bind inv_w: f64 = 1.0 / cw
+    bind nx: f64 = cx * inv_w
+    bind ny: f64 = cy * inv_w
+    bind nz: f64 = cz * inv_w
+    rt_store_f64(out_ndc, 0, nx * 0.5 + 0.5)
+    rt_store_f64(out_ndc, 1, 0.5 - ny * 0.5)
+    rt_store_f64(out_ndc, 2, nz * 0.5 + 0.5)
+    give nx >= -1.0 and nx <= 1.0 and ny >= -1.0 and ny <= 1.0 and nz >= -1.0 and nz <= 1.0
+
+pub op cam_free(c: i64) -> ()
+    math3d.vec3_free(rt_load_i64(c, 0))
+    math3d.vec3_free(rt_load_i64(c, 1))
+    math3d.vec3_free(rt_load_i64(c, 2))
+    math3d.mat4_free(rt_load_i64(c, 3))
+    math3d.mat4_free(rt_load_i64(c, 4))
+    math3d.mat4_free(rt_load_i64(c, 5))
+    math3d.fbuf_free(rt_load_i64(c, 6))
+    math3d.fbuf_free(rt_load_i64(c, 7))
+    rt_heap_free(c)

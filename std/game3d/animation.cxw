@@ -1,0 +1,68 @@
+-- CXW 3D Game Engine — Skeletal Animation, Blending & Two-Bone IK (std.game3d.animation)
+-- Drives realistic human rider poses: grips handlebars, places feet on pegs,
+-- leans into bike turns, cross-fades IDLE -> WALK -> RUN -> MOUNT -> RIDE -> WHEELIE.
+unit std.game3d.animation
+
+use std.game3d.math3d
+
+pub const STATE_IDLE: i64 = 0
+pub const STATE_WALK: i64 = 1
+pub const STATE_RUN: i64 = 2
+pub const STATE_MOUNT_BIKE: i64 = 3
+pub const STATE_RIDE_BIKE: i64 = 4
+pub const STATE_STUNT_WHEELIE: i64 = 5
+pub const STATE_FALL: i64 = 6
+
+-- Bone indices for standard 16-bone humanoid rig
+pub const BONE_ROOT: i64 = 0
+pub const BONE_PELVIS: i64 = 1
+pub const BONE_SPINE: i64 = 2
+pub const BONE_CHEST: i64 = 3
+pub const BONE_NECK: i64 = 4
+pub const BONE_HEAD: i64 = 5
+pub const BONE_L_UPPER_ARM: i64 = 6
+pub const BONE_L_FOREARM: i64 = 7
+pub const BONE_L_HAND: i64 = 8
+pub const BONE_R_UPPER_ARM: i64 = 9
+pub const BONE_R_FOREARM: i64 = 10
+pub const BONE_R_HAND: i64 = 11
+pub const BONE_L_THIGH: i64 = 12
+pub const BONE_L_SHIN: i64 = 13
+pub const BONE_R_THIGH: i64 = 14
+pub const BONE_R_SHIN: i64 = 15
+
+-- Analytic Two-Bone Inverse Kinematics via Law of Cosines.
+-- Computes upper-bone bend angle (shoulder/hip) and mid-joint hinge angle (elbow/knee)
+-- so rider hands lock onto bike handlebars and feet lock onto footpegs!
+-- out_angles (f64[2]): [0]=root_angle_rad, [1]=hinge_bend_rad
+pub op solve_two_bone_ik(len_upper: f64, len_lower: f64, target_dist: f64, out_angles: i64) -> bool
+    bind max_reach: f64 = (len_upper + len_lower) * 0.999
+    bind min_reach: f64 = math3d.abs_f64(len_upper - len_lower) + 0.001
+    bind d: f64 = math3d.clamp_f64(target_dist, min_reach, max_reach)
+    bind cos_root: f64 = math3d.clamp_f64((len_upper * len_upper + d * d - len_lower * len_lower) / (2.0 * len_upper * d), -1.0, 1.0)
+    bind cos_hinge: f64 = math3d.clamp_f64((len_upper * len_upper + len_lower * len_lower - d * d) / (2.0 * len_upper * len_lower), -1.0, 1.0)
+    rt_store_f64(out_angles, 0, math3d.acos_f64(cos_root))
+    rt_store_f64(out_angles, 1, math3d.pi() - math3d.acos_f64(cos_hinge))
+    give target_dist <= max_reach and target_dist >= min_reach
+
+-- Procedural walk/run gait cycle swing angle (radians)
+pub op gait_swing_angle(phase_rad: f64, state: i64) -> f64
+    when state == STATE_WALK
+        give math3d.sin_f64(phase_rad) * 0.42
+    else when state == STATE_RUN
+        give math3d.sin_f64(phase_rad) * 0.85
+    else when state == STATE_IDLE
+        give math3d.sin_f64(phase_rad * 0.5) * 0.03
+    give 0.0
+
+-- Cross-fade blend weight update (moves smoothly from 0.0 to 1.0 over duration)
+pub op crossfade_step(current_w: f64, dt: f64, blend_duration: f64) -> f64
+    when blend_duration <= math3d.eps()
+        give 1.0
+    give math3d.saturate(current_w + dt / blend_duration)
+
+-- Computes natural rider torso lean matching bike cornering & wheelie pitch
+pub op rider_lean_from_bike(bike_lean_rad: f64, wheelie_pitch_rad: f64, speed_mps: f64, out_pose: i64) -> ()
+    bind aero_tuck: f64 = math3d.clamp_f64(speed_mps * 0.008, 0.0, 0.38)
+    rt_store_f64(out_pose, 0, 0.14 + aero_tuck - wheelie_pitch_rad * 0.45)
+    rt_store_f64(out_pose, 1, bike_lean_rad * 1.15)

@@ -1,0 +1,196 @@
+-- CXW 3D Game Engine — PBR Material System (std.game3d.material)
+-- Unreal/Unity-inspired Metallic-Roughness PBR + Clearcoat (bike paint/helmet)
+-- + Subsurface Scattering (human skin/ears) + Sheen (fabric/clothing)
+-- + Emissive (headlights/brake lights) + mobile shader tier budgets.
+unit std.game3d.material
+
+use std.game3d.math3d
+
+pub const TIER_UNLIT: i64 = 0
+pub const TIER_SIMPLE_LIT: i64 = 1
+pub const TIER_PBR_MOBILE: i64 = 2
+pub const TIER_PBR_FULL: i64 = 3
+
+pub const ALPHA_OPAQUE: i64 = 0
+pub const ALPHA_CUTOUT: i64 = 1
+pub const ALPHA_BLEND: i64 = 2
+
+-- Shader feature keyword bitmask (enables minimal mobile shader variants)
+pub const KW_NORMAL_MAP: i64 = 1
+pub const KW_CLEARCOAT: i64 = 2
+pub const KW_SSS_SKIN: i64 = 4
+pub const KW_SHEEN: i64 = 8
+pub const KW_EMISSIVE: i64 = 16
+pub const KW_DOUBLE_SIDED: i64 = 32
+
+-- Material layout: header (2 x i64 = 16B)
+--   [0] floats (f64[16]):
+--       0:base_r 1:base_g 2:base_b 3:alpha
+--       4:metallic 5:roughness 6:ao 7:clearcoat
+--       8:clearcoat_rough 9:sss_strength 10:sheen 11:emissive_power
+--       12:emis_r 13:emis_g 14:emis_b 15:alpha_cutoff
+--   [1] ints (i64[8]):
+--       0:shader_tier 1:alpha_mode 2:keywords 3:albedo_tex
+--       4:normal_tex 5:mr_tex 6:emissive_tex 7:sort_key
+
+pub op mat_new(r: f64, g: f64, b: f64, metallic: f64, roughness: f64) -> i64
+    bind m: i64 = rt_heap_alloc(16)
+    bind fp: i64 = math3d.fbuf_new(16)
+    bind ip: i64 = rt_heap_alloc(64)
+    rt_store_f64(fp, 0, math3d.saturate(r))
+    rt_store_f64(fp, 1, math3d.saturate(g))
+    rt_store_f64(fp, 2, math3d.saturate(b))
+    rt_store_f64(fp, 3, 1.0)
+    rt_store_f64(fp, 4, math3d.saturate(metallic))
+    rt_store_f64(fp, 5, math3d.clamp_f64(roughness, 0.04, 1.0))
+    rt_store_f64(fp, 6, 1.0)
+    rt_store_f64(fp, 7, 0.0)
+    rt_store_f64(fp, 8, 0.1)
+    rt_store_f64(fp, 9, 0.0)
+    rt_store_f64(fp, 10, 0.0)
+    rt_store_f64(fp, 11, 0.0)
+    rt_store_f64(fp, 12, 0.0)
+    rt_store_f64(fp, 13, 0.0)
+    rt_store_f64(fp, 14, 0.0)
+    rt_store_f64(fp, 15, 0.5)
+    var i: i64 = 0
+    loop while i < 8
+        rt_store_i64(ip, i, 0)
+        i += 1
+    rt_store_i64(ip, 0, TIER_PBR_MOBILE)
+    rt_store_i64(ip, 1, ALPHA_OPAQUE)
+    rt_store_i64(ip, 3, -1)
+    rt_store_i64(ip, 4, -1)
+    rt_store_i64(ip, 5, -1)
+    rt_store_i64(ip, 6, -1)
+    rt_store_i64(m, 0, fp)
+    rt_store_i64(m, 1, ip)
+    mat_rebuild_sort_key(m)
+    give m
+
+pub op mat_f(m: i64, slot: i64) -> f64
+    give rt_load_f64(rt_load_i64(m, 0), slot)
+
+pub op mat_i(m: i64, slot: i64) -> i64
+    give rt_load_i64(rt_load_i64(m, 1), slot)
+
+pub op mat_set_clearcoat(m: i64, amount: f64, rough: f64) -> ()
+    bind fp: i64 = rt_load_i64(m, 0)
+    bind ip: i64 = rt_load_i64(m, 1)
+    rt_store_f64(fp, 7, math3d.saturate(amount))
+    rt_store_f64(fp, 8, math3d.clamp_f64(rough, 0.04, 1.0))
+    rt_store_i64(ip, 2, rt_load_i64(ip, 2) | KW_CLEARCOAT)
+    mat_rebuild_sort_key(m)
+
+pub op mat_set_sss(m: i64, strength: f64) -> ()
+    bind fp: i64 = rt_load_i64(m, 0)
+    bind ip: i64 = rt_load_i64(m, 1)
+    rt_store_f64(fp, 9, math3d.saturate(strength))
+    rt_store_i64(ip, 2, rt_load_i64(ip, 2) | KW_SSS_SKIN)
+    mat_rebuild_sort_key(m)
+
+pub op mat_set_sheen(m: i64, amount: f64) -> ()
+    bind fp: i64 = rt_load_i64(m, 0)
+    bind ip: i64 = rt_load_i64(m, 1)
+    rt_store_f64(fp, 10, math3d.saturate(amount))
+    rt_store_i64(ip, 2, rt_load_i64(ip, 2) | KW_SHEEN)
+    mat_rebuild_sort_key(m)
+
+pub op mat_set_emissive(m: i64, r: f64, g: f64, b: f64, power: f64) -> ()
+    bind fp: i64 = rt_load_i64(m, 0)
+    bind ip: i64 = rt_load_i64(m, 1)
+    rt_store_f64(fp, 11, math3d.max_f64(0.0, power))
+    rt_store_f64(fp, 12, math3d.saturate(r))
+    rt_store_f64(fp, 13, math3d.saturate(g))
+    rt_store_f64(fp, 14, math3d.saturate(b))
+    rt_store_i64(ip, 2, rt_load_i64(ip, 2) | KW_EMISSIVE)
+    mat_rebuild_sort_key(m)
+
+pub op mat_set_textures(m: i64, albedo_id: i64, normal_id: i64, mr_id: i64) -> ()
+    bind ip: i64 = rt_load_i64(m, 1)
+    rt_store_i64(ip, 3, albedo_id)
+    rt_store_i64(ip, 4, normal_id)
+    rt_store_i64(ip, 5, mr_id)
+    when normal_id >= 0
+        rt_store_i64(ip, 2, rt_load_i64(ip, 2) | KW_NORMAL_MAP)
+    mat_rebuild_sort_key(m)
+
+pub op mat_set_alpha(m: i64, mode: i64, alpha: f64) -> ()
+    bind fp: i64 = rt_load_i64(m, 0)
+    bind ip: i64 = rt_load_i64(m, 1)
+    rt_store_f64(fp, 3, math3d.saturate(alpha))
+    rt_store_i64(ip, 1, mode)
+    mat_rebuild_sort_key(m)
+
+-- Builds a compact state-sort key for draw-call batching (minimizes GPU shader switches).
+pub op mat_rebuild_sort_key(m: i64) -> ()
+    bind ip: i64 = rt_load_i64(m, 1)
+    bind alpha_mode: i64 = rt_load_i64(ip, 1)
+    bind tier: i64 = rt_load_i64(ip, 0)
+    bind kw: i64 = rt_load_i64(ip, 2)
+    bind tex: i64 = rt_load_i64(ip, 3) & 255
+    rt_store_i64(ip, 7, (alpha_mode << 24) | (tier << 20) | ((kw & 63) << 12) | tex)
+
+pub op mat_sort_key(m: i64) -> i64
+    give rt_load_i64(rt_load_i64(m, 1), 7)
+
+-- ── Curated Realistic Presets (Indian Bike Riding 3D & Human Characters) ─────
+
+pub op preset_bike_metallic_paint(r: f64, g: f64, b: f64) -> i64
+    bind m: i64 = mat_new(r, g, b, 0.72, 0.24)
+    mat_set_clearcoat(m, 0.95, 0.06)
+    give m
+
+pub op preset_chrome_metal() -> i64
+    give mat_new(0.88, 0.89, 0.92, 1.0, 0.14)
+
+pub op preset_tire_rubber() -> i64
+    give mat_new(0.08, 0.08, 0.09, 0.0, 0.88)
+
+pub op preset_asphalt_road() -> i64
+    give mat_new(0.16, 0.16, 0.17, 0.0, 0.86)
+
+-- Natural warm human skin with subsurface scattering tinting (no plastic look!)
+pub op preset_human_skin(r: f64, g: f64, b: f64) -> i64
+    bind m: i64 = mat_new(r, g, b, 0.0, 0.56)
+    mat_set_sss(m, 0.45)
+    give m
+
+pub op preset_denim_jeans() -> i64
+    bind m: i64 = mat_new(0.14, 0.22, 0.36, 0.0, 0.92)
+    mat_set_sheen(m, 0.38)
+    give m
+
+pub op preset_cotton_shirt(r: f64, g: f64, b: f64) -> i64
+    bind m: i64 = mat_new(r, g, b, 0.0, 0.86)
+    mat_set_sheen(m, 0.45)
+    give m
+
+pub op preset_helmet_gloss(r: f64, g: f64, b: f64) -> i64
+    bind m: i64 = mat_new(r, g, b, 0.12, 0.22)
+    mat_set_clearcoat(m, 1.0, 0.05)
+    give m
+
+pub op preset_headlight() -> i64
+    bind m: i64 = mat_new(1.0, 0.97, 0.86, 0.0, 0.10)
+    mat_set_emissive(m, 1.0, 0.96, 0.82, 6.5)
+    give m
+
+pub op preset_brakelight() -> i64
+    bind m: i64 = mat_new(0.85, 0.06, 0.05, 0.0, 0.18)
+    mat_set_emissive(m, 1.0, 0.08, 0.04, 4.2)
+    give m
+
+pub op preset_glass_visor() -> i64
+    bind m: i64 = mat_new(0.08, 0.12, 0.16, 0.1, 0.08)
+    mat_set_alpha(m, ALPHA_BLEND, 0.45)
+    mat_set_clearcoat(m, 0.8, 0.04)
+    give m
+
+pub op preset_city_concrete() -> i64
+    give mat_new(0.62, 0.59, 0.54, 0.0, 0.90)
+
+pub op mat_free(m: i64) -> ()
+    math3d.fbuf_free(rt_load_i64(m, 0))
+    rt_heap_free(rt_load_i64(m, 1))
+    rt_heap_free(m)

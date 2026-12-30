@@ -142,6 +142,11 @@ pub fn mangle_symbol(name: &str) -> String {
         "rt_buf_append_i64" => "cxw_rt_buf_append_i64".into(),
         "rt_heap_alloc" => "cxw_rt_heap_alloc".into(),
         "rt_heap_free" => "cxw_rt_heap_free".into(),
+        "rt_load_f64" => "cxw_rt_load_f64".into(),
+        "rt_store_f64" => "cxw_rt_store_f64".into(),
+        "rt_f64_sqrt" => "cxw_rt_f64_sqrt".into(),
+        "rt_f64_to_bits" => "cxw_rt_f64_to_bits".into(),
+        "rt_bits_to_f64" => "cxw_rt_bits_to_f64".into(),
         other => format!("cxw_fn_{}", other.replace("::", "__").replace('.', "_")),
     }
 }
@@ -175,6 +180,16 @@ pub fn emit_assembly(module: &IrModule, target: TargetTriple, debug_info: bool) 
     // Register runtime float builtin ABI.
     fn_param_is_float.insert("println_f64".into(), vec![true]);
     fn_ret_is_float.insert("println_f64".into(), false);
+    fn_param_is_float.insert("rt_load_f64".into(), vec![false, false]);
+    fn_ret_is_float.insert("rt_load_f64".into(), true);
+    fn_param_is_float.insert("rt_store_f64".into(), vec![false, false, true]);
+    fn_ret_is_float.insert("rt_store_f64".into(), false);
+    fn_param_is_float.insert("rt_f64_sqrt".into(), vec![true]);
+    fn_ret_is_float.insert("rt_f64_sqrt".into(), true);
+    fn_param_is_float.insert("rt_f64_to_bits".into(), vec![true]);
+    fn_ret_is_float.insert("rt_f64_to_bits".into(), false);
+    fn_param_is_float.insert("rt_bits_to_f64".into(), vec![false]);
+    fn_ret_is_float.insert("rt_bits_to_f64".into(), true);
     for f in &module.functions {
         fn_param_is_float.insert(
             f.name.clone(),

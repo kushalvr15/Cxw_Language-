@@ -1,0 +1,137 @@
+-- CXW 3D Game Engine — LOD, HLOD & Draw-Call Batching (std.game3d.lod)
+-- Screen-coverage LOD selection with hysteresis (prevents visual popping),
+-- mobile thermal/frame-time adaptive LOD bias, billboard/impostor cutoffs,
+-- and state-key draw-call batching (minimizes Vulkan/Metal/WebGL2 overhead).
+unit std.game3d.lod
+
+use std.game3d.math3d
+
+pub const LOD_0_HERO: i64 = 0
+pub const LOD_1_MEDIUM: i64 = 1
+pub const LOD_2_LOW: i64 = 2
+pub const LOD_3_IMPOSTOR: i64 = 3
+pub const LOD_CULLED: i64 = 4
+
+-- Selects LOD level using object bounding-sphere screen ratio (0..1+) with
+-- thermal/quality lod_bias (>1.0 keeps high detail; <1.0 degrades gracefully on hot phones).
+pub op select_lod(radius: f64, dist: f64, fov_y_rad: f64, lod_bias: f64) -> i64
+    when dist <= 0.01
+        give LOD_0_HERO
+    bind proj: f64 = 1.0 / math3d.tan_f64(fov_y_rad * 0.5)
+    bind cov: f64 = (radius * proj / dist) * lod_bias
+    when cov >= 0.20
+        give LOD_0_HERO
+    else when cov >= 0.09
+        give LOD_1_MEDIUM
+    else when cov >= 0.035
+        give LOD_2_LOW
+    else when cov >= 0.008
+        give LOD_3_IMPOSTOR
+    give LOD_CULLED
+
+-- Hysteresis-protected LOD update: prevents flickering when rider hovers near a threshold.
+pub op select_lod_hysteresis(prev_lod: i64, radius: f64, dist: f64, fov_y_rad: f64, lod_bias: f64) -> i64
+    bind raw: i64 = select_lod(radius, dist, fov_y_rad, lod_bias)
+    when raw == prev_lod
+        give prev_lod
+    when raw == prev_lod + 1
+        bind tightened: i64 = select_lod(radius, dist, fov_y_rad, lod_bias * 1.12)
+        when tightened == prev_lod
+            give prev_lod
+    else when raw == prev_lod - 1
+        bind widened: i64 = select_lod(radius, dist, fov_y_rad, lod_bias * 0.88)
+        when widened == prev_lod
+            give prev_lod
+    give raw
+
+-- Triangle budget multiplier per LOD tier (for vertex cost estimation)
+pub op lod_tri_ratio_pct(lod_level: i64) -> i64
+    when lod_level == LOD_0_HERO
+        give 100
+    else when lod_level == LOD_1_MEDIUM
+        give 50
+    else when lod_level == LOD_2_LOW
+        give 22
+    else when lod_level == LOD_3_IMPOSTOR
+        give 4
+    give 0
+
+-- ── Draw-Call Queue & Material State-Key Batch Sorter ─────────────────────────
+-- Header (5 x i64 = 40B):
+--   [0] count  [1] cap
+--   [2] keys_ptr   (i64[cap]: material_sort_key << 16 | mesh_id)
+--   [3] entity_ptr (i64[cap])
+--   [4] lod_ptr    (i64[cap])
+
+pub op batch_queue_new(capacity: i64) -> i64
+    var max_cap: i64 = capacity
+    when max_cap < 32
+        max_cap = 32
+    bind q: i64 = rt_heap_alloc(40)
+    rt_store_i64(q, 0, 0)
+    rt_store_i64(q, 1, max_cap)
+    rt_store_i64(q, 2, rt_heap_alloc(max_cap * 8))
+    rt_store_i64(q, 3, rt_heap_alloc(max_cap * 8))
+    rt_store_i64(q, 4, rt_heap_alloc(max_cap * 8))
+    give q
+
+pub op batch_queue_clear(q: i64) -> ()
+    rt_store_i64(q, 0, 0)
+
+pub op batch_queue_count(q: i64) -> i64
+    give rt_load_i64(q, 0)
+
+pub op batch_queue_push(q: i64, mat_sort_key: i64, mesh_id: i64, entity_id: i64, lod_level: i64) -> bool
+    bind cnt: i64 = rt_load_i64(q, 0)
+    when cnt >= rt_load_i64(q, 1)
+        give false
+    bind combined_key: i64 = (mat_sort_key << 16) | (mesh_id & 65535)
+    rt_store_i64(rt_load_i64(q, 2), cnt, combined_key)
+    rt_store_i64(rt_load_i64(q, 3), cnt, entity_id)
+    rt_store_i64(rt_load_i64(q, 4), cnt, lod_level)
+    rt_store_i64(q, 0, cnt + 1)
+    give true
+
+-- In-place insertion sort by state key (fast on frame-to-frame coherent draw lists).
+pub op batch_queue_sort(q: i64) -> ()
+    bind cnt: i64 = rt_load_i64(q, 0)
+    bind keys: i64 = rt_load_i64(q, 2)
+    bind ents: i64 = rt_load_i64(q, 3)
+    bind lods: i64 = rt_load_i64(q, 4)
+    var i: i64 = 1
+    loop while i < cnt
+        bind k: i64 = rt_load_i64(keys, i)
+        bind e: i64 = rt_load_i64(ents, i)
+        bind l: i64 = rt_load_i64(lods, i)
+        var j: i64 = i - 1
+        loop while j >= 0
+            when rt_load_i64(keys, j) <= k
+                stop
+            rt_store_i64(keys, j + 1, rt_load_i64(keys, j))
+            rt_store_i64(ents, j + 1, rt_load_i64(ents, j))
+            rt_store_i64(lods, j + 1, rt_load_i64(lods, j))
+            j -= 1
+        rt_store_i64(keys, j + 1, k)
+        rt_store_i64(ents, j + 1, e)
+        rt_store_i64(lods, j + 1, l)
+        i += 1
+
+-- Counts unique material/mesh batches (GPU draw calls after instancing/batching).
+pub op batch_queue_draw_calls(q: i64) -> i64
+    bind cnt: i64 = rt_load_i64(q, 0)
+    when cnt <= 0
+        give 0
+    bind keys: i64 = rt_load_i64(q, 2)
+    var batches: i64 = 1
+    var i: i64 = 1
+    loop while i < cnt
+        when rt_load_i64(keys, i) != rt_load_i64(keys, i - 1)
+            batches += 1
+        i += 1
+    give batches
+
+pub op batch_queue_free(q: i64) -> ()
+    rt_heap_free(rt_load_i64(q, 2))
+    rt_heap_free(rt_load_i64(q, 3))
+    rt_heap_free(rt_load_i64(q, 4))
+    rt_heap_free(q)

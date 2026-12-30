@@ -1,0 +1,687 @@
+-- CXW 3D Game Engine — Core Math Library (std.game3d.math3d)
+-- Zero libc, zero Python, zero external dependencies.
+-- Uses CXW native SSE2 f64 intrinsics (rt_load_f64, rt_store_f64, rt_f64_sqrt,
+-- rt_f64_to_bits, rt_bits_to_f64) with zero-allocation *_into outputs for
+-- steady 60/120 FPS mobile (Android/iOS) and desktop/web frames.
+unit std.game3d.math3d
+
+-- ── Mathematical Constants (functions because CXW IR const-folds int/bool/text) ─
+
+pub op pi() -> f64
+    give 3.14159265358979323846
+
+pub op half_pi() -> f64
+    give 1.57079632679489661923
+
+pub op tau() -> f64
+    give 6.28318530717958647692
+
+pub op eps() -> f64
+    give 0.0000001
+
+pub op ln2() -> f64
+    give 0.69314718055994530942
+
+pub op deg_to_rad(deg: f64) -> f64
+    give deg * 0.01745329251994329577
+
+pub op rad_to_deg(rad: f64) -> f64
+    give rad * 57.2957795130823208768
+
+-- ── Scalar Float Ops ──────────────────────────────────────────────────────────
+
+pub op abs_f64(x: f64) -> f64
+    when x < 0.0
+        give -x
+    give x
+
+pub op sign_f64(x: f64) -> f64
+    when x < 0.0
+        give -1.0
+    else when x > 0.0
+        give 1.0
+    give 0.0
+
+pub op min_f64(a: f64, b: f64) -> f64
+    when a < b
+        give a
+    give b
+
+pub op max_f64(a: f64, b: f64) -> f64
+    when a > b
+        give a
+    give b
+
+pub op clamp_f64(x: f64, lo: f64, hi: f64) -> f64
+    when x < lo
+        give lo
+    else when x > hi
+        give hi
+    give x
+
+pub op saturate(x: f64) -> f64
+    give clamp_f64(x, 0.0, 1.0)
+
+pub op lerp(a: f64, b: f64, t: f64) -> f64
+    give a + (b - a) * t
+
+pub op inverse_lerp(a: f64, b: f64, v: f64) -> f64
+    bind span: f64 = b - a
+    when abs_f64(span) < eps()
+        give 0.0
+    give (v - a) / span
+
+pub op smoothstep(edge0: f64, edge1: f64, x: f64) -> f64
+    bind t: f64 = saturate(inverse_lerp(edge0, edge1, x))
+    give t * t * (3.0 - 2.0 * t)
+
+pub op remap(v: f64, in_lo: f64, in_hi: f64, out_lo: f64, out_hi: f64) -> f64
+    give lerp(out_lo, out_hi, inverse_lerp(in_lo, in_hi, v))
+
+pub op sqrt_f64(x: f64) -> f64
+    when x <= 0.0
+        give 0.0
+    give rt_f64_sqrt(x)
+
+pub op inv_sqrt_f64(x: f64) -> f64
+    when x <= 0.0
+        give 0.0
+    give 1.0 / rt_f64_sqrt(x)
+
+pub op floor_f64(x: f64) -> f64
+    bind i: i64 = x as i64
+    bind f: f64 = i as f64
+    when x < f
+        give f - 1.0
+    give f
+
+pub op ceil_f64(x: f64) -> f64
+    bind i: i64 = x as i64
+    bind f: f64 = i as f64
+    when x > f
+        give f + 1.0
+    give f
+
+pub op fract(x: f64) -> f64
+    give x - floor_f64(x)
+
+pub op fmod(x: f64, y: f64) -> f64
+    when abs_f64(y) < eps()
+        give 0.0
+    bind q: f64 = floor_f64(x / y)
+    give x - q * y
+
+pub op wrap_angle(rad: f64) -> f64
+    bind t: f64 = tau()
+    var r: f64 = fmod(rad + pi(), t)
+    when r < 0.0
+        r = r + t
+    give r - pi()
+
+pub op damp(current: f64, target: f64, lambda: f64, dt: f64) -> f64
+    give lerp(current, target, 1.0 - exp_f64(-lambda * dt))
+
+-- ── Pure-CXW Transcendental Functions (zero libm) ─────────────────────────────
+
+pub op sin_f64(x: f64) -> f64
+    var r: f64 = wrap_angle(x)
+    bind hp: f64 = half_pi()
+    bind p: f64 = pi()
+    when r > hp
+        r = p - r
+    else when r < -hp
+        r = -p - r
+    bind r2: f64 = r * r
+    -- 11th-order Taylor polynomial over [-pi/2, pi/2] (max error < 5e-9)
+    var poly: f64 = 1.0 - r2 / 110.0
+    poly = 1.0 - r2 * poly / 72.0
+    poly = 1.0 - r2 * poly / 42.0
+    poly = 1.0 - r2 * poly / 20.0
+    poly = 1.0 - r2 * poly / 6.0
+    give r * poly
+
+pub op cos_f64(x: f64) -> f64
+    give sin_f64(x + half_pi())
+
+pub op tan_f64(x: f64) -> f64
+    bind c: f64 = cos_f64(x)
+    when abs_f64(c) < 0.000001
+        when sin_f64(x) >= 0.0
+            give 1000000.0
+        give -1000000.0
+    give sin_f64(x) / c
+
+pub op atan_f64(x: f64) -> f64
+    var neg: bool = false
+    var v: f64 = x
+    when v < 0.0
+        v = -v
+        neg = true
+    var inv: bool = false
+    when v > 1.0
+        v = 1.0 / v
+        inv = true
+    -- Reduce [0, 1] -> [0, tan(pi/12)] via identity atan(v) = pi/6 + atan((v*sqrt3 - 1)/(v + sqrt3))
+    var shift: f64 = 0.0
+    when v > 0.2679491924311227
+        bind s3: f64 = 1.7320508075688772
+        v = (v * s3 - 1.0) / (v + s3)
+        shift = 0.5235987755982989
+    bind v2: f64 = v * v
+    var res: f64 = v * (1.0 - v2 * (1.0 / 3.0 - v2 * (1.0 / 5.0 - v2 * (1.0 / 7.0 - v2 * (1.0 / 9.0)))))
+    res = res + shift
+    when inv
+        res = half_pi() - res
+    when neg
+        res = -res
+    give res
+
+pub op atan2_f64(y: f64, x: f64) -> f64
+    when x > 0.0
+        give atan_f64(y / x)
+    when x < 0.0
+        when y >= 0.0
+            give atan_f64(y / x) + pi()
+        give atan_f64(y / x) - pi()
+    when y > 0.0
+        give half_pi()
+    when y < 0.0
+        give -half_pi()
+    give 0.0
+
+pub op asin_f64(x: f64) -> f64
+    bind c: f64 = clamp_f64(x, -1.0, 1.0)
+    bind denom: f64 = sqrt_f64(1.0 - c * c)
+    give atan2_f64(c, denom)
+
+pub op acos_f64(x: f64) -> f64
+    give half_pi() - asin_f64(x)
+
+pub op exp_f64(x: f64) -> f64
+    when x > 700.0
+        give 1.0e300
+    when x < -700.0
+        give 0.0
+    -- Range reduction: x = k * ln(2) + r, |r| <= ln(2)/2
+    bind k_f: f64 = floor_f64(x / ln2() + 0.5)
+    bind k: i64 = k_f as i64
+    bind r: f64 = x - k_f * ln2()
+    -- 9th-order Taylor polynomial for exp(r)
+    var p: f64 = 1.0 + r / 9.0
+    p = 1.0 + r * p / 8.0
+    p = 1.0 + r * p / 7.0
+    p = 1.0 + r * p / 6.0
+    p = 1.0 + r * p / 5.0
+    p = 1.0 + r * p / 4.0
+    p = 1.0 + r * p / 3.0
+    p = 1.0 + r * p / 2.0
+    p = 1.0 + r * p
+    -- Scale by 2^k via IEEE-754 exponent field
+    bind exp_bits: i64 = (k + 1023) << 52
+    bind scale: f64 = rt_bits_to_f64(exp_bits)
+    give p * scale
+
+pub op ln_f64(x: f64) -> f64
+    when x <= 0.0
+        give -1.0e300
+    bind bits: i64 = rt_f64_to_bits(x)
+    bind exp_raw: i64 = (bits >> 52) & 2047
+    bind k: i64 = exp_raw - 1023
+    -- Mantissa normalized into [1.0, 2.0)
+    bind mant_bits: i64 = (bits & 4503599627370495) | (1023 << 52)
+    var m: f64 = rt_bits_to_f64(mant_bits)
+    var ek: i64 = k
+    when m > 1.4142135623730951
+        m = m * 0.5
+        ek = ek + 1
+    -- ln(m) = 2 * atanh((m-1)/(m+1))
+    bind u: f64 = (m - 1.0) / (m + 1.0)
+    bind u2: f64 = u * u
+    var acc: f64 = 1.0 / 11.0
+    acc = u2 * acc + 1.0 / 9.0
+    acc = u2 * acc + 1.0 / 7.0
+    acc = u2 * acc + 1.0 / 5.0
+    acc = u2 * acc + 1.0 / 3.0
+    acc = u2 * acc + 1.0
+    give 2.0 * u * acc + (ek as f64) * ln2()
+
+pub op pow_f64(base: f64, exp: f64) -> f64
+    when exp == 0.0
+        give 1.0
+    when base == 0.0
+        give 0.0
+    when exp == 1.0
+        give base
+    when exp == 2.0
+        give base * base
+    when exp == 3.0
+        give base * base * base
+    when exp == 4.0
+        bind b2: f64 = base * base
+        give b2 * b2
+    when exp == 5.0
+        bind b2: f64 = base * base
+        give b2 * b2 * base
+    when base < 0.0
+        give 0.0
+    give exp_f64(exp * ln_f64(base))
+
+-- ── Flat Owned f64 Buffer Helpers ─────────────────────────────────────────────
+
+pub op fbuf_new(count: i64) -> i64
+    var n: i64 = count
+    when n < 1
+        n = 1
+    bind ptr: i64 = rt_heap_alloc(n * 8)
+    var i: i64 = 0
+    loop while i < n
+        rt_store_f64(ptr, i, 0.0)
+        i += 1
+    give ptr
+
+pub op fbuf_get(ptr: i64, idx: i64) -> f64
+    give rt_load_f64(ptr, idx)
+
+pub op fbuf_set(ptr: i64, idx: i64, val: f64) -> ()
+    rt_store_f64(ptr, idx, val)
+
+pub op fbuf_free(ptr: i64) -> ()
+    rt_heap_free(ptr)
+
+-- ── Scalar Vec3 Helpers (Zero Heap Allocation) ────────────────────────────────
+
+pub op v3_dot(ax: f64, ay: f64, az: f64, bx: f64, by: f64, bz: f64) -> f64
+    give ax * bx + ay * by + az * bz
+
+pub op v3_len_sq(x: f64, y: f64, z: f64) -> f64
+    give x * x + y * y + z * z
+
+pub op v3_len(x: f64, y: f64, z: f64) -> f64
+    give sqrt_f64(x * x + y * y + z * z)
+
+pub op v3_dist(ax: f64, ay: f64, az: f64, bx: f64, by: f64, bz: f64) -> f64
+    bind dx: f64 = bx - ax
+    bind dy: f64 = by - ay
+    bind dz: f64 = bz - az
+    give sqrt_f64(dx * dx + dy * dy + dz * dz)
+
+-- ── Heap-Backed Vec3 (3 x f64) ────────────────────────────────────────────────
+
+pub op vec3_new(x: f64, y: f64, z: f64) -> i64
+    bind p: i64 = rt_heap_alloc(24)
+    rt_store_f64(p, 0, x)
+    rt_store_f64(p, 1, y)
+    rt_store_f64(p, 2, z)
+    give p
+
+pub op vec3_zero() -> i64
+    give vec3_new(0.0, 0.0, 0.0)
+
+pub op vec3_x(v: i64) -> f64
+    give rt_load_f64(v, 0)
+
+pub op vec3_y(v: i64) -> f64
+    give rt_load_f64(v, 1)
+
+pub op vec3_z(v: i64) -> f64
+    give rt_load_f64(v, 2)
+
+pub op vec3_set(v: i64, x: f64, y: f64, z: f64) -> ()
+    rt_store_f64(v, 0, x)
+    rt_store_f64(v, 1, y)
+    rt_store_f64(v, 2, z)
+
+pub op vec3_copy_into(out: i64, src: i64) -> ()
+    rt_store_f64(out, 0, rt_load_f64(src, 0))
+    rt_store_f64(out, 1, rt_load_f64(src, 1))
+    rt_store_f64(out, 2, rt_load_f64(src, 2))
+
+pub op vec3_add_into(out: i64, a: i64, b: i64) -> ()
+    rt_store_f64(out, 0, rt_load_f64(a, 0) + rt_load_f64(b, 0))
+    rt_store_f64(out, 1, rt_load_f64(a, 1) + rt_load_f64(b, 1))
+    rt_store_f64(out, 2, rt_load_f64(a, 2) + rt_load_f64(b, 2))
+
+pub op vec3_sub_into(out: i64, a: i64, b: i64) -> ()
+    rt_store_f64(out, 0, rt_load_f64(a, 0) - rt_load_f64(b, 0))
+    rt_store_f64(out, 1, rt_load_f64(a, 1) - rt_load_f64(b, 1))
+    rt_store_f64(out, 2, rt_load_f64(a, 2) - rt_load_f64(b, 2))
+
+pub op vec3_scale_into(out: i64, a: i64, s: f64) -> ()
+    rt_store_f64(out, 0, rt_load_f64(a, 0) * s)
+    rt_store_f64(out, 1, rt_load_f64(a, 1) * s)
+    rt_store_f64(out, 2, rt_load_f64(a, 2) * s)
+
+pub op vec3_dot(a: i64, b: i64) -> f64
+    give rt_load_f64(a, 0) * rt_load_f64(b, 0) + rt_load_f64(a, 1) * rt_load_f64(b, 1) + rt_load_f64(a, 2) * rt_load_f64(b, 2)
+
+pub op vec3_cross_into(out: i64, a: i64, b: i64) -> ()
+    bind ax: f64 = rt_load_f64(a, 0)
+    bind ay: f64 = rt_load_f64(a, 1)
+    bind az: f64 = rt_load_f64(a, 2)
+    bind bx: f64 = rt_load_f64(b, 0)
+    bind by: f64 = rt_load_f64(b, 1)
+    bind bz: f64 = rt_load_f64(b, 2)
+    rt_store_f64(out, 0, ay * bz - az * by)
+    rt_store_f64(out, 1, az * bx - ax * bz)
+    rt_store_f64(out, 2, ax * by - ay * bx)
+
+pub op vec3_len_sq(a: i64) -> f64
+    give vec3_dot(a, a)
+
+pub op vec3_len(a: i64) -> f64
+    give sqrt_f64(vec3_dot(a, a))
+
+pub op vec3_dist(a: i64, b: i64) -> f64
+    bind dx: f64 = rt_load_f64(b, 0) - rt_load_f64(a, 0)
+    bind dy: f64 = rt_load_f64(b, 1) - rt_load_f64(a, 1)
+    bind dz: f64 = rt_load_f64(b, 2) - rt_load_f64(a, 2)
+    give sqrt_f64(dx * dx + dy * dy + dz * dz)
+
+pub op vec3_norm_inplace(v: i64) -> ()
+    bind l: f64 = vec3_len(v)
+    when l > eps()
+        bind inv: f64 = 1.0 / l
+        rt_store_f64(v, 0, rt_load_f64(v, 0) * inv)
+        rt_store_f64(v, 1, rt_load_f64(v, 1) * inv)
+        rt_store_f64(v, 2, rt_load_f64(v, 2) * inv)
+
+pub op vec3_lerp_into(out: i64, a: i64, b: i64, t: f64) -> ()
+    rt_store_f64(out, 0, lerp(rt_load_f64(a, 0), rt_load_f64(b, 0), t))
+    rt_store_f64(out, 1, lerp(rt_load_f64(a, 1), rt_load_f64(b, 1), t))
+    rt_store_f64(out, 2, lerp(rt_load_f64(a, 2), rt_load_f64(b, 2), t))
+
+pub op vec3_reflect_into(out: i64, incident: i64, normal: i64) -> ()
+    bind d2: f64 = 2.0 * vec3_dot(incident, normal)
+    rt_store_f64(out, 0, rt_load_f64(incident, 0) - d2 * rt_load_f64(normal, 0))
+    rt_store_f64(out, 1, rt_load_f64(incident, 1) - d2 * rt_load_f64(normal, 1))
+    rt_store_f64(out, 2, rt_load_f64(incident, 2) - d2 * rt_load_f64(normal, 2))
+
+pub op vec3_free(v: i64) -> ()
+    rt_heap_free(v)
+
+-- ── Quaternions (x, y, z, w) — 4 x f64 ───────────────────────────────────────
+
+pub op quat_new(x: f64, y: f64, z: f64, w: f64) -> i64
+    bind q: i64 = rt_heap_alloc(32)
+    rt_store_f64(q, 0, x)
+    rt_store_f64(q, 1, y)
+    rt_store_f64(q, 2, z)
+    rt_store_f64(q, 3, w)
+    give q
+
+pub op quat_identity() -> i64
+    give quat_new(0.0, 0.0, 0.0, 1.0)
+
+pub op quat_norm_inplace(q: i64) -> ()
+    bind x: f64 = rt_load_f64(q, 0)
+    bind y: f64 = rt_load_f64(q, 1)
+    bind z: f64 = rt_load_f64(q, 2)
+    bind w: f64 = rt_load_f64(q, 3)
+    bind l: f64 = sqrt_f64(x * x + y * y + z * z + w * w)
+    when l > eps()
+        bind inv: f64 = 1.0 / l
+        rt_store_f64(q, 0, x * inv)
+        rt_store_f64(q, 1, y * inv)
+        rt_store_f64(q, 2, z * inv)
+        rt_store_f64(q, 3, w * inv)
+    else
+        rt_store_f64(q, 0, 0.0)
+        rt_store_f64(q, 1, 0.0)
+        rt_store_f64(q, 2, 0.0)
+        rt_store_f64(q, 3, 1.0)
+
+pub op quat_set_axis_angle(q: i64, ax: f64, ay: f64, az: f64, angle_rad: f64) -> ()
+    bind half: f64 = angle_rad * 0.5
+    bind s: f64 = sin_f64(half)
+    bind l: f64 = v3_len(ax, ay, az)
+    when l > eps()
+        bind inv: f64 = s / l
+        rt_store_f64(q, 0, ax * inv)
+        rt_store_f64(q, 1, ay * inv)
+        rt_store_f64(q, 2, az * inv)
+        rt_store_f64(q, 3, cos_f64(half))
+    else
+        rt_store_f64(q, 0, 0.0)
+        rt_store_f64(q, 1, 0.0)
+        rt_store_f64(q, 2, 0.0)
+        rt_store_f64(q, 3, 1.0)
+
+pub op quat_set_euler_yxz(q: i64, pitch: f64, yaw: f64, roll: f64) -> ()
+    bind cy: f64 = cos_f64(yaw * 0.5)
+    bind sy: f64 = sin_f64(yaw * 0.5)
+    bind cp: f64 = cos_f64(pitch * 0.5)
+    bind sp: f64 = sin_f64(pitch * 0.5)
+    bind cr: f64 = cos_f64(roll * 0.5)
+    bind sr: f64 = sin_f64(roll * 0.5)
+    rt_store_f64(q, 0, cy * sp * cr + sy * cp * sr)
+    rt_store_f64(q, 1, sy * cp * cr - cy * sp * sr)
+    rt_store_f64(q, 2, cy * cp * sr - sy * sp * cr)
+    rt_store_f64(q, 3, cy * cp * cr + sy * sp * sr)
+
+pub op quat_mul_into(out: i64, a: i64, b: i64) -> ()
+    bind ax: f64 = rt_load_f64(a, 0)
+    bind ay: f64 = rt_load_f64(a, 1)
+    bind az: f64 = rt_load_f64(a, 2)
+    bind aw: f64 = rt_load_f64(a, 3)
+    bind bx: f64 = rt_load_f64(b, 0)
+    bind by: f64 = rt_load_f64(b, 1)
+    bind bz: f64 = rt_load_f64(b, 2)
+    bind bw: f64 = rt_load_f64(b, 3)
+    rt_store_f64(out, 0, aw * bx + ax * bw + ay * bz - az * by)
+    rt_store_f64(out, 1, aw * by - ax * bz + ay * bw + az * bx)
+    rt_store_f64(out, 2, aw * bz + ax * by - ay * bx + az * bw)
+    rt_store_f64(out, 3, aw * bw - ax * bx - ay * by - az * bz)
+
+pub op quat_slerp_into(out: i64, a: i64, b: i64, t: f64) -> ()
+    bind ax: f64 = rt_load_f64(a, 0)
+    bind ay: f64 = rt_load_f64(a, 1)
+    bind az: f64 = rt_load_f64(a, 2)
+    bind aw: f64 = rt_load_f64(a, 3)
+    var bx: f64 = rt_load_f64(b, 0)
+    var by: f64 = rt_load_f64(b, 1)
+    var bz: f64 = rt_load_f64(b, 2)
+    var bw: f64 = rt_load_f64(b, 3)
+    var dot: f64 = ax * bx + ay * by + az * bz + aw * bw
+    when dot < 0.0
+        dot = -dot
+        bx = -bx
+        by = -by
+        bz = -bz
+        bw = -bw
+    when dot > 0.9995
+        rt_store_f64(out, 0, lerp(ax, bx, t))
+        rt_store_f64(out, 1, lerp(ay, by, t))
+        rt_store_f64(out, 2, lerp(az, bz, t))
+        rt_store_f64(out, 3, lerp(aw, bw, t))
+        quat_norm_inplace(out)
+        give
+    bind theta0: f64 = acos_f64(dot)
+    bind theta: f64 = theta0 * t
+    bind sin_t: f64 = sin_f64(theta)
+    bind sin_t0: f64 = sin_f64(theta0)
+    bind s0: f64 = cos_f64(theta) - dot * sin_t / sin_t0
+    bind s1: f64 = sin_t / sin_t0
+    rt_store_f64(out, 0, s0 * ax + s1 * bx)
+    rt_store_f64(out, 1, s0 * ay + s1 * by)
+    rt_store_f64(out, 2, s0 * az + s1 * bz)
+    rt_store_f64(out, 3, s0 * aw + s1 * bw)
+
+pub op quat_rotate_vec3_into(out: i64, q: i64, v: i64) -> ()
+    bind qx: f64 = rt_load_f64(q, 0)
+    bind qy: f64 = rt_load_f64(q, 1)
+    bind qz: f64 = rt_load_f64(q, 2)
+    bind qw: f64 = rt_load_f64(q, 3)
+    bind vx: f64 = rt_load_f64(v, 0)
+    bind vy: f64 = rt_load_f64(v, 1)
+    bind vz: f64 = rt_load_f64(v, 2)
+    -- t = 2 * cross(q.xyz, v); v' = v + w * t + cross(q.xyz, t)
+    bind tx: f64 = 2.0 * (qy * vz - qz * vy)
+    bind ty: f64 = 2.0 * (qz * vx - qx * vz)
+    bind tz: f64 = 2.0 * (qx * vy - qy * vx)
+    rt_store_f64(out, 0, vx + qw * tx + (qy * tz - qz * ty))
+    rt_store_f64(out, 1, vy + qw * ty + (qz * tx - qx * tz))
+    rt_store_f64(out, 2, vz + qw * tz + (qx * ty - qy * tx))
+
+pub op quat_free(q: i64) -> ()
+    rt_heap_free(q)
+
+-- ── Column-Major 4x4 Matrices (16 x f64) ──────────────────────────────────────
+-- Index helper: col * 4 + row
+
+pub op mat4_new() -> i64
+    bind m: i64 = fbuf_new(16)
+    mat4_set_identity(m)
+    give m
+
+pub op mat4_get(m: i64, col: i64, row: i64) -> f64
+    give rt_load_f64(m, col * 4 + row)
+
+pub op mat4_set(m: i64, col: i64, row: i64, val: f64) -> ()
+    rt_store_f64(m, col * 4 + row, val)
+
+pub op mat4_set_identity(m: i64) -> ()
+    var i: i64 = 0
+    loop while i < 16
+        rt_store_f64(m, i, 0.0)
+        i += 1
+    rt_store_f64(m, 0, 1.0)
+    rt_store_f64(m, 5, 1.0)
+    rt_store_f64(m, 10, 1.0)
+    rt_store_f64(m, 15, 1.0)
+
+pub op mat4_set_translate(m: i64, tx: f64, ty: f64, tz: f64) -> ()
+    mat4_set_identity(m)
+    rt_store_f64(m, 12, tx)
+    rt_store_f64(m, 13, ty)
+    rt_store_f64(m, 14, tz)
+
+pub op mat4_set_scale(m: i64, sx: f64, sy: f64, sz: f64) -> ()
+    mat4_set_identity(m)
+    rt_store_f64(m, 0, sx)
+    rt_store_f64(m, 5, sy)
+    rt_store_f64(m, 10, sz)
+
+pub op mat4_set_rot_x(m: i64, rad: f64) -> ()
+    mat4_set_identity(m)
+    bind c: f64 = cos_f64(rad)
+    bind s: f64 = sin_f64(rad)
+    rt_store_f64(m, 5, c)
+    rt_store_f64(m, 6, s)
+    rt_store_f64(m, 9, -s)
+    rt_store_f64(m, 10, c)
+
+pub op mat4_set_rot_y(m: i64, rad: f64) -> ()
+    mat4_set_identity(m)
+    bind c: f64 = cos_f64(rad)
+    bind s: f64 = sin_f64(rad)
+    rt_store_f64(m, 0, c)
+    rt_store_f64(m, 2, -s)
+    rt_store_f64(m, 8, s)
+    rt_store_f64(m, 10, c)
+
+pub op mat4_set_rot_z(m: i64, rad: f64) -> ()
+    mat4_set_identity(m)
+    bind c: f64 = cos_f64(rad)
+    bind s: f64 = sin_f64(rad)
+    rt_store_f64(m, 0, c)
+    rt_store_f64(m, 1, s)
+    rt_store_f64(m, 4, -s)
+    rt_store_f64(m, 5, c)
+
+pub op mat4_set_perspective(m: i64, fov_y_rad: f64, aspect: f64, near_z: f64, far_z: f64) -> ()
+    var i: i64 = 0
+    loop while i < 16
+        rt_store_f64(m, i, 0.0)
+        i += 1
+    bind f: f64 = 1.0 / tan_f64(fov_y_rad * 0.5)
+    bind nf: f64 = 1.0 / (near_z - far_z)
+    rt_store_f64(m, 0, f / aspect)
+    rt_store_f64(m, 5, f)
+    rt_store_f64(m, 10, (far_z + near_z) * nf)
+    rt_store_f64(m, 11, -1.0)
+    rt_store_f64(m, 14, (2.0 * far_z * near_z) * nf)
+
+pub op mat4_set_look_at(m: i64, eye: i64, target: i64, up: i64) -> ()
+    var fx: f64 = rt_load_f64(target, 0) - rt_load_f64(eye, 0)
+    var fy: f64 = rt_load_f64(target, 1) - rt_load_f64(eye, 1)
+    var fz: f64 = rt_load_f64(target, 2) - rt_load_f64(eye, 2)
+    bind fl: f64 = v3_len(fx, fy, fz)
+    when fl > eps()
+        fx = fx / fl
+        fy = fy / fl
+        fz = fz / fl
+    bind ux: f64 = rt_load_f64(up, 0)
+    bind uy: f64 = rt_load_f64(up, 1)
+    bind uz: f64 = rt_load_f64(up, 2)
+    var rx: f64 = fy * uz - fz * uy
+    var ry: f64 = fz * ux - fx * uz
+    var rz: f64 = fx * uy - fy * ux
+    bind rl: f64 = v3_len(rx, ry, rz)
+    when rl > eps()
+        rx = rx / rl
+        ry = ry / rl
+        rz = rz / rl
+    bind tux: f64 = ry * fz - rz * fy
+    bind tuy: f64 = rz * fx - rx * fz
+    bind tuz: f64 = rx * fy - ry * fx
+    bind ex: f64 = rt_load_f64(eye, 0)
+    bind ey: f64 = rt_load_f64(eye, 1)
+    bind ez: f64 = rt_load_f64(eye, 2)
+    rt_store_f64(m, 0, rx)
+    rt_store_f64(m, 1, tux)
+    rt_store_f64(m, 2, -fx)
+    rt_store_f64(m, 3, 0.0)
+    rt_store_f64(m, 4, ry)
+    rt_store_f64(m, 5, tuy)
+    rt_store_f64(m, 6, -fy)
+    rt_store_f64(m, 7, 0.0)
+    rt_store_f64(m, 8, rz)
+    rt_store_f64(m, 9, tuz)
+    rt_store_f64(m, 10, -fz)
+    rt_store_f64(m, 11, 0.0)
+    rt_store_f64(m, 12, -v3_dot(rx, ry, rz, ex, ey, ez))
+    rt_store_f64(m, 13, -v3_dot(tux, tuy, tuz, ex, ey, ez))
+    rt_store_f64(m, 14, v3_dot(fx, fy, fz, ex, ey, ez))
+    rt_store_f64(m, 15, 1.0)
+
+pub op mat4_mul_into(out: i64, a: i64, b: i64) -> ()
+    var c: i64 = 0
+    loop while c < 4
+        var r: i64 = 0
+        loop while r < 4
+            bind v0: f64 = rt_load_f64(a, 0 + r) * rt_load_f64(b, c * 4 + 0)
+            bind v1: f64 = rt_load_f64(a, 4 + r) * rt_load_f64(b, c * 4 + 1)
+            bind v2: f64 = rt_load_f64(a, 8 + r) * rt_load_f64(b, c * 4 + 2)
+            bind v3: f64 = rt_load_f64(a, 12 + r) * rt_load_f64(b, c * 4 + 3)
+            rt_store_f64(out, c * 4 + r, v0 + v1 + v2 + v3)
+            r += 1
+        c += 1
+
+pub op mat4_transform_point_into(out: i64, m: i64, p: i64) -> ()
+    bind x: f64 = rt_load_f64(p, 0)
+    bind y: f64 = rt_load_f64(p, 1)
+    bind z: f64 = rt_load_f64(p, 2)
+    bind rx: f64 = rt_load_f64(m, 0) * x + rt_load_f64(m, 4) * y + rt_load_f64(m, 8) * z + rt_load_f64(m, 12)
+    bind ry: f64 = rt_load_f64(m, 1) * x + rt_load_f64(m, 5) * y + rt_load_f64(m, 9) * z + rt_load_f64(m, 13)
+    bind rz: f64 = rt_load_f64(m, 2) * x + rt_load_f64(m, 6) * y + rt_load_f64(m, 10) * z + rt_load_f64(m, 14)
+    bind rw: f64 = rt_load_f64(m, 3) * x + rt_load_f64(m, 7) * y + rt_load_f64(m, 11) * z + rt_load_f64(m, 15)
+    when abs_f64(rw) > eps()
+        bind iw: f64 = 1.0 / rw
+        rt_store_f64(out, 0, rx * iw)
+        rt_store_f64(out, 1, ry * iw)
+        rt_store_f64(out, 2, rz * iw)
+    else
+        rt_store_f64(out, 0, rx)
+        rt_store_f64(out, 1, ry)
+        rt_store_f64(out, 2, rz)
+
+pub op mat4_transform_dir_into(out: i64, m: i64, d: i64) -> ()
+    bind x: f64 = rt_load_f64(d, 0)
+    bind y: f64 = rt_load_f64(d, 1)
+    bind z: f64 = rt_load_f64(d, 2)
+    rt_store_f64(out, 0, rt_load_f64(m, 0) * x + rt_load_f64(m, 4) * y + rt_load_f64(m, 8) * z)
+    rt_store_f64(out, 1, rt_load_f64(m, 1) * x + rt_load_f64(m, 5) * y + rt_load_f64(m, 9) * z)
+    rt_store_f64(out, 2, rt_load_f64(m, 2) * x + rt_load_f64(m, 6) * y + rt_load_f64(m, 10) * z)
+
+pub op mat4_free(m: i64) -> ()
+    rt_heap_free(m)

@@ -1,0 +1,131 @@
+-- CXW 3D Game Engine — Mobile HUD & UI Engine (std.game3d.ui)
+-- Designed specifically for Android & iOS bike-riding / open-world games
+-- (Indian Bikes Driving 3D style HUD): safe-area notch insets, multi-touch
+-- hit-testing, steer buttons, throttle/brake pedals, wheelie/nitro buttons,
+-- speedometer/gear/RPM gauge, minimap projection & cheat-code phone dialer!
+unit std.game3d.ui
+
+use std.game3d.math3d
+
+pub const WIDGET_PANEL: i64 = 0
+pub const WIDGET_BUTTON: i64 = 1
+pub const WIDGET_PEDAL: i64 = 2
+pub const WIDGET_JOYSTICK: i64 = 3
+pub const WIDGET_GAUGE: i64 = 4
+pub const WIDGET_MINIMAP: i64 = 5
+pub const WIDGET_PHONE_DIALER: i64 = 6
+
+-- UI Manager header (6 x i64 = 48B):
+--   [0] screen_w_bits (f64)  [1] screen_h_bits (f64)
+--   [2] count  [3] cap
+--   [4] rects (f64[cap*4]: x, y, w, h in safe pixels)
+--   [5] meta  (i64[cap*3]: widget_id, widget_type, pressed)
+
+pub op ui_new(screen_w: f64, screen_h: f64, capacity: i64) -> i64
+    var max_cap: i64 = capacity
+    when max_cap < 16
+        max_cap = 16
+    bind u: i64 = rt_heap_alloc(48)
+    rt_store_i64(u, 0, rt_f64_to_bits(screen_w))
+    rt_store_i64(u, 1, rt_f64_to_bits(screen_h))
+    rt_store_i64(u, 2, 0)
+    rt_store_i64(u, 3, max_cap)
+    rt_store_i64(u, 4, math3d.fbuf_new(max_cap * 4))
+    rt_store_i64(u, 5, rt_heap_alloc(max_cap * 24))
+    give u
+
+pub op ui_add_widget(u: i64, widget_id: i64, widget_type: i64, x: f64, y: f64, w: f64, h: f64) -> i64
+    bind cnt: i64 = rt_load_i64(u, 2)
+    when cnt >= rt_load_i64(u, 3)
+        give -1
+    bind rects: i64 = rt_load_i64(u, 4)
+    bind wmeta: i64 = rt_load_i64(u, 5)
+    bind b4: i64 = cnt * 4
+    bind b3: i64 = cnt * 3
+    rt_store_f64(rects, b4 + 0, x)
+    rt_store_f64(rects, b4 + 1, y)
+    rt_store_f64(rects, b4 + 2, w)
+    rt_store_f64(rects, b4 + 3, h)
+    rt_store_i64(wmeta, b3 + 0, widget_id)
+    rt_store_i64(wmeta, b3 + 1, widget_type)
+    rt_store_i64(wmeta, b3 + 2, 0)
+    rt_store_i64(u, 2, cnt + 1)
+    give cnt
+
+pub op ui_widget_count(u: i64) -> i64
+    give rt_load_i64(u, 2)
+
+-- Builds standard mobile open-world vehicle touch HUD with notch safe-area insets.
+pub op ui_build_mobile_vehicle_hud(u: i64, safe_left: f64, safe_right: f64, safe_bottom: f64, safe_top: f64) -> ()
+    bind sw: f64 = rt_bits_to_f64(rt_load_i64(u, 0))
+    bind sh: f64 = rt_bits_to_f64(rt_load_i64(u, 1))
+    -- Bottom-left steering arrows
+    ui_add_widget(u, 101, WIDGET_BUTTON, safe_left + 24.0, sh - safe_bottom - 140.0, 110.0, 110.0)   -- Steer Left
+    ui_add_widget(u, 102, WIDGET_BUTTON, safe_left + 152.0, sh - safe_bottom - 140.0, 110.0, 110.0)  -- Steer Right
+    -- Bottom-right throttle/brake pedals & stunt/boost actions
+    ui_add_widget(u, 201, WIDGET_PEDAL, sw - safe_right - 130.0, sh - safe_bottom - 200.0, 100.0, 175.0)   -- Race/Throttle
+    ui_add_widget(u, 202, WIDGET_PEDAL, sw - safe_right - 256.0, sh - safe_bottom - 145.0, 105.0, 120.0)   -- Brake
+    ui_add_widget(u, 203, WIDGET_BUTTON, sw - safe_right - 260.0, sh - safe_bottom - 270.0, 96.0, 96.0)    -- Wheelie/Stunt
+    ui_add_widget(u, 204, WIDGET_BUTTON, sw - safe_right - 130.0, sh - safe_bottom - 315.0, 96.0, 96.0)    -- Nitro
+    ui_add_widget(u, 205, WIDGET_BUTTON, sw - safe_right - 380.0, sh - safe_bottom - 140.0, 96.0, 96.0)    -- Jump/Mount
+    -- Top-left circular minimap radar
+    ui_add_widget(u, 301, WIDGET_MINIMAP, safe_left + 24.0, safe_top + 20.0, 165.0, 165.0)
+    -- Top-center digital speedometer / gear / RPM bar
+    ui_add_widget(u, 302, WIDGET_GAUGE, sw * 0.5 - 110.0, safe_top + 20.0, 220.0, 76.0)
+    -- Right-edge in-game phone/dialer widget
+    ui_add_widget(u, 401, WIDGET_PHONE_DIALER, sw - safe_right - 96.0, safe_top + 28.0, 72.0, 118.0)
+
+-- Multi-touch hit test returning matched widget_id, or -1 if touch misses HUD.
+pub op ui_hit_test(u: i64, touch_x: f64, touch_y: f64) -> i64
+    bind cnt: i64 = rt_load_i64(u, 2)
+    bind rects: i64 = rt_load_i64(u, 4)
+    bind wmeta: i64 = rt_load_i64(u, 5)
+    var i: i64 = cnt - 1
+    loop while i >= 0
+        bind b4: i64 = i * 4
+        bind rx: f64 = rt_load_f64(rects, b4 + 0)
+        bind ry: f64 = rt_load_f64(rects, b4 + 1)
+        bind rw: f64 = rt_load_f64(rects, b4 + 2)
+        bind rh: f64 = rt_load_f64(rects, b4 + 3)
+        when touch_x >= rx and touch_x <= rx + rw and touch_y >= ry and touch_y <= ry + rh
+            bind wid: i64 = rt_load_i64(wmeta, i * 3 + 0)
+            rt_store_i64(wmeta, i * 3 + 2, 1)
+            give wid
+        i -= 1
+    give -1
+
+-- Minimap radar projection: maps world target (tx,tz) relative to player into [0..1] radar coords.
+pub op ui_minimap_project(px: f64, pz: f64, tx: f64, tz: f64, radar_range_m: f64, out_uv: i64) -> bool
+    when radar_range_m <= 0.1
+        give false
+    bind nx: f64 = (tx - px) / radar_range_m
+    bind nz: f64 = (tz - pz) / radar_range_m
+    bind d: f64 = math3d.sqrt_f64(nx * nx + nz * nz)
+    bind clamped: f64 = math3d.min_f64(1.0, d)
+    var ux: f64 = 0.5
+    var uz: f64 = 0.5
+    when d > math3d.eps()
+        ux = 0.5 + (nx / d) * clamped * 0.48
+        uz = 0.5 - (nz / d) * clamped * 0.48
+    rt_store_f64(out_uv, 0, ux)
+    rt_store_f64(out_uv, 1, uz)
+    give d <= 1.0
+
+-- Generic phone/dialer code lookup helper: returns mapped action/spawn ID (0=none).
+pub op ui_phone_code_lookup(code: i64) -> i64
+    when code == 1111
+        give 10
+    else when code == 2222
+        give 11
+    else when code == 3333
+        give 12
+    else when code == 4444
+        give 20
+    else when code == 9999
+        give 99
+    give 0
+
+pub op ui_free(u: i64) -> ()
+    math3d.fbuf_free(rt_load_i64(u, 4))
+    rt_heap_free(rt_load_i64(u, 5))
+    rt_heap_free(u)

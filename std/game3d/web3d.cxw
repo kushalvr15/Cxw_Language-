@@ -1,0 +1,138 @@
+-- CXW 3D Game Engine — Lightweight Web 3D & Low-Server-CPU Sync (std.game3d.web3d)
+-- Three.js-style scene graph JSON descriptor export (WebGPU / WebGL2 client),
+-- quantized binary delta-state encoder/decoder (encodes ONLY moved entities so
+-- server CPU & bandwidth stay tiny), and client-side smooth interpolation.
+unit std.game3d.web3d
+
+use std.game3d.math3d
+use std.collections.byte_buf
+
+-- Fixed-point quantization at 0.01m precision into signed i16 (-327.68m .. +327.67m)
+pub op quantize_pos_cm(v: f64) -> i64
+    bind q: i64 = (v * 100.0) as i64
+    when q < -32767
+        give -32767
+    when q > 32767
+        give 32767
+    give q
+
+pub op dequantize_pos_cm(q: i64) -> f64
+    give (q as f64) * 0.01
+
+-- Writes a signed 16-bit integer little-endian into a byte_buf
+op sbuf_push_i16_le(b: i64, val: i64) -> ()
+    bind u: i64 = val & 65535
+    byte_buf.sbuf_push_byte(b, u & 255)
+    byte_buf.sbuf_push_byte(b, (u >> 8) & 255)
+
+-- Reads a signed 16-bit integer little-endian from raw byte pointer
+pub op read_i16_le(ptr: i64, offset: i64) -> i64
+    bind lo: i64 = rt_load_u8(ptr, offset)
+    bind hi: i64 = rt_load_u8(ptr, offset + 1)
+    var u: i64 = lo | (hi << 8)
+    when u >= 32768
+        u = u - 65536
+    give u
+
+-- Encodes a compact binary delta packet containing ONLY entities whose position
+-- changed by more than eps_m meters. Unchanged entities cost 0 bytes!
+-- Returns byte_buf containing: [dirty_count: u16][id: u16, qx: i16, qy: i16, qz: i16]...
+pub op encode_delta_packet(entity_count: i64, prev_pos: i64, cur_pos: i64, eps_m: f64) -> i64
+    bind b: i64 = byte_buf.sbuf_new(256)
+    -- Reserve 2-byte header for dirty count
+    sbuf_push_i16_le(b, 0)
+    var dirty: i64 = 0
+    var i: i64 = 0
+    loop while i < entity_count
+        bind b3: i64 = i * 3
+        bind dx: f64 = rt_load_f64(cur_pos, b3 + 0) - rt_load_f64(prev_pos, b3 + 0)
+        bind dy: f64 = rt_load_f64(cur_pos, b3 + 1) - rt_load_f64(prev_pos, b3 + 1)
+        bind dz: f64 = rt_load_f64(cur_pos, b3 + 2) - rt_load_f64(prev_pos, b3 + 2)
+        when dx * dx + dy * dy + dz * dz >= eps_m * eps_m
+            sbuf_push_i16_le(b, i)
+            sbuf_push_i16_le(b, quantize_pos_cm(rt_load_f64(cur_pos, b3 + 0)))
+            sbuf_push_i16_le(b, quantize_pos_cm(rt_load_f64(cur_pos, b3 + 1)))
+            sbuf_push_i16_le(b, quantize_pos_cm(rt_load_f64(cur_pos, b3 + 2)))
+            dirty += 1
+        i += 1
+    bind ptr: i64 = byte_buf.sbuf_ptr(b)
+    rt_store_u8(ptr, 0, dirty & 255)
+    rt_store_u8(ptr, 1, (dirty >> 8) & 255)
+    give b
+
+-- Decodes a binary delta packet back into out_pos (f64[entity_count*3]). Returns dirty count applied.
+pub op decode_delta_packet(pkt_buf: i64, out_pos: i64) -> i64
+    bind ptr: i64 = byte_buf.sbuf_ptr(pkt_buf)
+    bind len: i64 = byte_buf.sbuf_len(pkt_buf)
+    when len < 2
+        give 0
+    bind dirty: i64 = rt_load_u8(ptr, 0) | (rt_load_u8(ptr, 1) << 8)
+    var off: i64 = 2
+    var k: i64 = 0
+    loop while k < dirty and off + 8 <= len
+        bind id: i64 = rt_load_u8(ptr, off) | (rt_load_u8(ptr, off + 1) << 8)
+        bind qx: i64 = read_i16_le(ptr, off + 2)
+        bind qy: i64 = read_i16_le(ptr, off + 4)
+        bind qz: i64 = read_i16_le(ptr, off + 6)
+        bind b3: i64 = id * 3
+        rt_store_f64(out_pos, b3 + 0, dequantize_pos_cm(qx))
+        rt_store_f64(out_pos, b3 + 1, dequantize_pos_cm(qy))
+        rt_store_f64(out_pos, b3 + 2, dequantize_pos_cm(qz))
+        off = off + 8
+        k += 1
+    give dirty
+
+-- Client-side smooth interpolation between server ticks (e.g. 15 Hz server -> 60/120 FPS WebGPU/WebGL2)
+pub op client_interpolate_pos(render_pos: i64, net_pos: i64, count: i64, alpha: f64) -> ()
+    bind a: f64 = math3d.saturate(alpha)
+    var i: i64 = 0
+    loop while i < count * 3
+        bind cur: f64 = rt_load_f64(render_pos, i)
+        bind tgt: f64 = rt_load_f64(net_pos, i)
+        rt_store_f64(render_pos, i, math3d.lerp(cur, tgt, a))
+        i += 1
+
+-- Calculates bandwidth reduction percentage vs naive full JSON snapshot (approx 96B/entity).
+pub op delta_bandwidth_saved_pct(entity_count: i64, delta_bytes: i64) -> i64
+    bind naive: i64 = entity_count * 96
+    when naive <= 0
+        give 0
+    when delta_bytes >= naive
+        give 0
+    give ((naive - delta_bytes) * 100) / naive
+
+op push_kv_str(b: i64, key: text, val: text) -> ()
+    byte_buf.sbuf_push_byte(b, 34)
+    byte_buf.sbuf_append_cstr(b, key)
+    byte_buf.sbuf_push_byte(b, 34)
+    byte_buf.sbuf_push_byte(b, 58)
+    byte_buf.sbuf_push_byte(b, 34)
+    byte_buf.sbuf_append_cstr(b, val)
+    byte_buf.sbuf_push_byte(b, 34)
+
+op push_kv_i64(b: i64, key: text, val: i64) -> ()
+    byte_buf.sbuf_push_byte(b, 34)
+    byte_buf.sbuf_append_cstr(b, key)
+    byte_buf.sbuf_push_byte(b, 34)
+    byte_buf.sbuf_push_byte(b, 58)
+    byte_buf.sbuf_append_i64(b, val)
+
+-- Emits a compact Three.js-style WebGPU/WebGL2 scene descriptor JSON via byte_buf.
+pub op export_web_scene_json(scene_name: text, instanced_count: i64, draw_calls: i64, server_tick_hz: i64) -> i64
+    bind b: i64 = byte_buf.sbuf_new(512)
+    byte_buf.sbuf_push_byte(b, 123)
+    push_kv_str(b, "engine", "cxw-web3d")
+    byte_buf.sbuf_push_byte(b, 44)
+    push_kv_str(b, "renderer", "webgpu_or_webgl2")
+    byte_buf.sbuf_push_byte(b, 44)
+    push_kv_str(b, "scene", scene_name)
+    byte_buf.sbuf_push_byte(b, 44)
+    push_kv_i64(b, "instancedMeshes", instanced_count)
+    byte_buf.sbuf_push_byte(b, 44)
+    push_kv_i64(b, "drawCalls", draw_calls)
+    byte_buf.sbuf_push_byte(b, 44)
+    push_kv_i64(b, "serverTickHz", server_tick_hz)
+    byte_buf.sbuf_push_byte(b, 44)
+    push_kv_str(b, "deltaCompression", "i16_cm")
+    byte_buf.sbuf_push_byte(b, 125)
+    give b
