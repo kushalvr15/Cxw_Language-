@@ -1,0 +1,89 @@
+-- CXW Owned Growable ByteBuf / String Buffer (zero libc, zero Rust runtime, zero Python).
+-- Always keeps a trailing NUL byte so sbuf_ptr() is safe for C-string & syscall consumers.
+-- Header layout (3 x i64 = 24 bytes): [0]=len, [1]=cap, [2]=data_ptr
+unit std.collections.byte_buf
+
+pub op sbuf_new(init_capacity: i64) -> i64
+    var capacity: i64 = init_capacity
+    when capacity < 256
+        capacity = 256
+    bind hdr: i64 = rt_heap_alloc(24)
+    bind data: i64 = rt_heap_alloc(capacity)
+    rt_store_u8(data, 0, 0)
+    rt_store_i64(hdr, 0, 0)
+    rt_store_i64(hdr, 1, capacity)
+    rt_store_i64(hdr, 2, data)
+    give hdr
+
+pub op sbuf_len(b: i64) -> i64
+    give rt_load_i64(b, 0)
+
+pub op sbuf_capacity(b: i64) -> i64
+    give rt_load_i64(b, 1)
+
+pub op sbuf_ptr(b: i64) -> i64
+    give rt_load_i64(b, 2)
+
+pub op sbuf_reserve(b: i64, needed: i64) -> ()
+    bind len: i64 = rt_load_i64(b, 0)
+    var capacity: i64 = rt_load_i64(b, 1)
+    when needed < capacity
+        give
+    var new_capacity: i64 = capacity
+    loop while new_capacity <= needed
+        new_capacity = new_capacity * 2
+    bind old_data: i64 = rt_load_i64(b, 2)
+    bind new_data: i64 = rt_heap_alloc(new_capacity)
+    rt_memcpy(new_data, old_data, len + 1)
+    rt_heap_free(old_data)
+    rt_store_i64(b, 1, new_capacity)
+    rt_store_i64(b, 2, new_data)
+
+pub op sbuf_push_byte(b: i64, byte_val: i64) -> ()
+    bind len: i64 = rt_load_i64(b, 0)
+    sbuf_reserve(b, len + 2)
+    bind data: i64 = rt_load_i64(b, 2)
+    bind next_len: i64 = rt_buf_append_byte(data, len, byte_val)
+    rt_store_u8(data, next_len, 0)
+    rt_store_i64(b, 0, next_len)
+
+pub op sbuf_append_cstr(b: i64, s: text) -> ()
+    bind len: i64 = rt_load_i64(b, 0)
+    sbuf_reserve(b, len + 1024)
+    bind data: i64 = rt_load_i64(b, 2)
+    bind next_len: i64 = rt_buf_append_cstr(data, len, s)
+    rt_store_u8(data, next_len, 0)
+    rt_store_i64(b, 0, next_len)
+
+pub op sbuf_append_i64(b: i64, val: i64) -> ()
+    bind len: i64 = rt_load_i64(b, 0)
+    sbuf_reserve(b, len + 32)
+    bind data: i64 = rt_load_i64(b, 2)
+    bind next_len: i64 = rt_buf_append_i64(data, len, val)
+    rt_store_u8(data, next_len, 0)
+    rt_store_i64(b, 0, next_len)
+
+pub op sbuf_append_slice(b: i64, src: i64, start: i64, end_pos: i64) -> ()
+    bind count: i64 = end_pos - start
+    when count <= 0
+        give
+    bind len: i64 = rt_load_i64(b, 0)
+    sbuf_reserve(b, len + count + 1)
+    bind data: i64 = rt_load_i64(b, 2)
+    var i: i64 = start
+    var out_len: i64 = len
+    loop while i < end_pos
+        out_len = rt_buf_append_byte(data, out_len, rt_load_u8(src, i))
+        i += 1
+    rt_store_u8(data, out_len, 0)
+    rt_store_i64(b, 0, out_len)
+
+pub op sbuf_clear(b: i64) -> ()
+    bind data: i64 = rt_load_i64(b, 2)
+    rt_store_u8(data, 0, 0)
+    rt_store_i64(b, 0, 0)
+
+pub op sbuf_free(b: i64) -> ()
+    bind data: i64 = rt_load_i64(b, 2)
+    rt_heap_free(data)
+    rt_heap_free(b)

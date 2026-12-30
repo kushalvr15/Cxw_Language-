@@ -1,0 +1,136 @@
+-- CXW Owned Growable Hash Map (i64 -> i64), open addressing with linear probing.
+-- Zero libc, zero Rust runtime, zero Python.
+-- Header layout (5 x i64 = 40 bytes): [0]=len, [1]=cap, [2]=keys_ptr, [3]=vals_ptr, [4]=states_ptr
+unit std.collections.map_i64
+
+op hash_i64(key: i64, capacity: i64) -> i64
+    var h: i64 = key
+    when h < 0
+        h = 0 - h
+    bind mixed: i64 = (h * 2654435761)
+    var p: i64 = mixed % capacity
+    when p < 0
+        p = p + capacity
+    give p
+
+op zero_states(ptr: i64, capacity: i64) -> ()
+    var i: i64 = 0
+    loop while i < capacity
+        rt_store_u8(ptr, i, 0)
+        i += 1
+
+pub op map_new(init_capacity: i64) -> i64
+    var capacity: i64 = 16
+    loop while capacity < init_capacity
+        capacity = capacity * 2
+    bind hdr: i64 = rt_heap_alloc(40)
+    bind keys: i64 = rt_heap_alloc(capacity * 8)
+    bind vals: i64 = rt_heap_alloc(capacity * 8)
+    bind states: i64 = rt_heap_alloc(capacity)
+    zero_states(states, capacity)
+    rt_store_i64(hdr, 0, 0)
+    rt_store_i64(hdr, 1, capacity)
+    rt_store_i64(hdr, 2, keys)
+    rt_store_i64(hdr, 3, vals)
+    rt_store_i64(hdr, 4, states)
+    give hdr
+
+pub op map_len(m: i64) -> i64
+    give rt_load_i64(m, 0)
+
+op map_insert_raw(keys: i64, vals: i64, states: i64, capacity: i64, key: i64, val: i64) -> bool
+    var idx: i64 = hash_i64(key, capacity)
+    var probes: i64 = 0
+    loop while probes < capacity
+        bind st: i64 = rt_load_u8(states, idx)
+        when st == 0
+            rt_store_i64(keys, idx, key)
+            rt_store_i64(vals, idx, val)
+            rt_store_u8(states, idx, 1)
+            give true
+        when rt_load_i64(keys, idx) == key
+            rt_store_i64(vals, idx, val)
+            give false
+        idx = (idx + 1) % capacity
+        probes += 1
+    give false
+
+op map_grow(m: i64) -> ()
+    bind old_capacity: i64 = rt_load_i64(m, 1)
+    bind old_keys: i64 = rt_load_i64(m, 2)
+    bind old_vals: i64 = rt_load_i64(m, 3)
+    bind old_states: i64 = rt_load_i64(m, 4)
+
+    bind new_capacity: i64 = old_capacity * 2
+    bind new_keys: i64 = rt_heap_alloc(new_capacity * 8)
+    bind new_vals: i64 = rt_heap_alloc(new_capacity * 8)
+    bind new_states: i64 = rt_heap_alloc(new_capacity)
+    zero_states(new_states, new_capacity)
+
+    var i: i64 = 0
+    loop while i < old_capacity
+        when rt_load_u8(old_states, i) == 1
+            bind k: i64 = rt_load_i64(old_keys, i)
+            bind v: i64 = rt_load_i64(old_vals, i)
+            map_insert_raw(new_keys, new_vals, new_states, new_capacity, k, v)
+        i += 1
+
+    rt_heap_free(old_keys)
+    rt_heap_free(old_vals)
+    rt_heap_free(old_states)
+
+    rt_store_i64(m, 1, new_capacity)
+    rt_store_i64(m, 2, new_keys)
+    rt_store_i64(m, 3, new_vals)
+    rt_store_i64(m, 4, new_states)
+
+pub op map_put(m: i64, key: i64, val: i64) -> ()
+    bind len: i64 = rt_load_i64(m, 0)
+    bind capacity: i64 = rt_load_i64(m, 1)
+    when (len + 1) * 10 >= capacity * 7
+        map_grow(m)
+    bind cur_capacity: i64 = rt_load_i64(m, 1)
+    bind keys: i64 = rt_load_i64(m, 2)
+    bind vals: i64 = rt_load_i64(m, 3)
+    bind states: i64 = rt_load_i64(m, 4)
+    when map_insert_raw(keys, vals, states, cur_capacity, key, val)
+        rt_store_i64(m, 0, len + 1)
+
+pub op map_has(m: i64, key: i64) -> bool
+    bind capacity: i64 = rt_load_i64(m, 1)
+    bind keys: i64 = rt_load_i64(m, 2)
+    bind states: i64 = rt_load_i64(m, 4)
+    var idx: i64 = hash_i64(key, capacity)
+    var probes: i64 = 0
+    loop while probes < capacity
+        bind st: i64 = rt_load_u8(states, idx)
+        when st == 0
+            give false
+        when rt_load_i64(keys, idx) == key
+            give true
+        idx = (idx + 1) % capacity
+        probes += 1
+    give false
+
+pub op map_get(m: i64, key: i64, fallback: i64) -> i64
+    bind capacity: i64 = rt_load_i64(m, 1)
+    bind keys: i64 = rt_load_i64(m, 2)
+    bind vals: i64 = rt_load_i64(m, 3)
+    bind states: i64 = rt_load_i64(m, 4)
+    var idx: i64 = hash_i64(key, capacity)
+    var probes: i64 = 0
+    loop while probes < capacity
+        bind st: i64 = rt_load_u8(states, idx)
+        when st == 0
+            give fallback
+        when rt_load_i64(keys, idx) == key
+            give rt_load_i64(vals, idx)
+        idx = (idx + 1) % capacity
+        probes += 1
+    give fallback
+
+pub op map_free(m: i64) -> ()
+    rt_heap_free(rt_load_i64(m, 2))
+    rt_heap_free(rt_load_i64(m, 3))
+    rt_heap_free(rt_load_i64(m, 4))
+    rt_heap_free(m)

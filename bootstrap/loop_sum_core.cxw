@@ -1,0 +1,18 @@
+-- Multi-construct CXW program compiled directly by bootstrap/cxwc.cxw v2!
+-- Exercises bind, var, loop while, when/else, +=, <=, ==, println_text, println_i64, give.
+unit examples.loop_sum_core
+
+op main() -> i32
+    var sum: i64 = 0
+    var i: i64 = 1
+    bind limit: i64 = 10
+    loop while i <= limit
+        sum += i
+        i += 1
+    println_i64(sum)
+    when sum == 55
+        println_text("LOOP_WHEN_OK")
+        give 42
+    else
+        println_text("LOOP_WHEN_FAIL")
+        give 1

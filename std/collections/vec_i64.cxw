@@ -1,0 +1,60 @@
+-- CXW Owned Growable Vector of i64 (zero libc, zero Rust runtime, zero Python).
+-- Backed by CXW's freestanding mmap/munmap allocator.
+-- Header layout (3 x i64 = 24 bytes): [0]=len, [1]=cap, [2]=data_ptr
+unit std.collections.vec_i64
+
+pub op vec_new(init_capacity: i64) -> i64
+    var capacity: i64 = init_capacity
+    when capacity < 8
+        capacity = 8
+    bind hdr: i64 = rt_heap_alloc(24)
+    bind data: i64 = rt_heap_alloc(capacity * 8)
+    rt_store_i64(hdr, 0, 0)
+    rt_store_i64(hdr, 1, capacity)
+    rt_store_i64(hdr, 2, data)
+    give hdr
+
+pub op vec_len(v: i64) -> i64
+    give rt_load_i64(v, 0)
+
+pub op vec_capacity(v: i64) -> i64
+    give rt_load_i64(v, 1)
+
+pub op vec_get(v: i64, idx: i64) -> i64
+    bind data: i64 = rt_load_i64(v, 2)
+    give rt_load_i64(data, idx)
+
+pub op vec_set(v: i64, idx: i64, val: i64) -> ()
+    bind data: i64 = rt_load_i64(v, 2)
+    rt_store_i64(data, idx, val)
+
+pub op vec_push(v: i64, val: i64) -> ()
+    bind len: i64 = rt_load_i64(v, 0)
+    var capacity: i64 = rt_load_i64(v, 1)
+    var data: i64 = rt_load_i64(v, 2)
+    when len >= capacity
+        bind new_capacity: i64 = capacity * 2
+        bind new_data: i64 = rt_heap_alloc(new_capacity * 8)
+        rt_memcpy(new_data, data, len * 8)
+        rt_heap_free(data)
+        data = new_data
+        capacity = new_capacity
+        rt_store_i64(v, 1, capacity)
+        rt_store_i64(v, 2, data)
+    rt_store_i64(data, len, val)
+    rt_store_i64(v, 0, len + 1)
+
+pub op vec_pop(v: i64) -> i64
+    bind len: i64 = rt_load_i64(v, 0)
+    when len <= 0
+        give 0
+    bind next_len: i64 = len - 1
+    bind data: i64 = rt_load_i64(v, 2)
+    bind val: i64 = rt_load_i64(data, next_len)
+    rt_store_i64(v, 0, next_len)
+    give val
+
+pub op vec_free(v: i64) -> ()
+    bind data: i64 = rt_load_i64(v, 2)
+    rt_heap_free(data)
+    rt_heap_free(v)

@@ -99,6 +99,10 @@ impl IrType {
                 | IrType::Usize
         )
     }
+
+    pub fn is_float(&self) -> bool {
+        matches!(self, IrType::F32 | IrType::F64)
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]

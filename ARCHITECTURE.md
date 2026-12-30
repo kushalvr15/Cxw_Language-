@@ -66,7 +66,9 @@ DiagnosticBag (Human & JSON rendering)
 - `std/gpu`, `std/graphics`, `std/ai`: native `.cxw` modules compiled directly to standalone static ELF64 executables.
 - Physical GPU kernel execution remains honestly marked `BLOCKED` in this CPU-only VM.
 
-### Phase 8 — Bootstrap & Core-Subset Self-Hosting (`IN PROGRESS`)
-- `runtime/core_entry.s` & `runtime/filesystem/io.s`: freestanding Linux x86-64 syscalls for `argc`/`argv`, `openat`/`read`/`write`/`close`, byte load/store, C-string length/equality, and buffer append helpers.
-- `bootstrap/`: core compiler subset (`lexer.cxw`, `ir_ops.cxw`, `codegen_x86.cxw`, `pkg_policy.cxw`, `driver.cxw`) verified by `stage0_to_stage1.sh` (deterministic `.cxw.ir` SHA-256 `f84e8ada...`), plus `bootstrap/cxwc.cxw` (21 KB static ELF64 compiler written 100% in CXW) verified by `verify_self_host.sh` compiling `hello_core.cxw` and dynamic test inputs to runnable x86-64 ELF64 executables.
-- **Full `Stage-2 == Stage-3` self-hosting is explicitly NOT yet claimed complete**; remaining prerequisites (growable heap collections, register allocation, SSE2 float codegen, full grammar port) are documented in `docs/bootstrap.md`.
+### Phase 8 — Bootstrap, Regalloc, SSE2 & Core-Subset Self-Hosting (`IN PROGRESS`)
+- `compiler/backend/src/regalloc.rs` & `compiler/backend/src/lib.rs`: loop-aware linear-scan register allocator (`%rbx`, `%r12`–`%r15` with 16-byte stack alignment & callee-saved preservation) and full SSE2 `f64`/`f32` codegen (`addsd`/`subsd`/`mulsd`/`divsd`, NaN-safe `ucomisd`, `cvtsi2sd`/`cvttsd2si`, `%xmm` ABI).
+- `runtime/core_entry.s` & `runtime/filesystem/io.s`: freestanding Linux x86-64 syscalls for `argc`/`argv`, `openat`/`read`/`write`/`close`, `u8`/`i64` load/store, `memcpy`, C-string length/equality, buffer append helpers, and pure-SSE2 `cxw_rt_println_f64`.
+- `std/collections/{vec_i64,byte_buf,map_i64}.cxw`: owned growable heap collections backed by CXW's `mmap`/`munmap` allocator (zero libc / zero Rust runtime / zero Python).
+- `bootstrap/cxwc.cxw` v2 (30 KB static ELF64): dogfoods `byte_buf` & `vec_i64` to compile `unit`, `op main() -> i32`, `bind`/`var` locals, assignments, `println_text`, `println_i64`, nested `when`/`else`, `loop while`, arithmetic/comparison ops, and `give` into runnable x86-64 ELF64 executables (`verify_self_host.sh`).
+- **Full `Stage-2 == Stage-3` self-hosting is explicitly NOT yet claimed complete**; remaining prerequisites (`mem2reg` for `var` locals, user-defined multi-fn calls, full grammar port) are documented in `docs/bootstrap.md`.

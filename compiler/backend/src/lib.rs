@@ -2,10 +2,14 @@
 //! Supports live SysV64 Linux x86-64 code generation and Win64 ABI emission,
 //! with honest target descriptors for all 6 planned platforms.
 
+mod regalloc;
+
 use cxw_diagnostics::{Diagnostic, DiagnosticBag, SourceId, Span};
 use cxw_ir::*;
 use std::collections::BTreeMap;
 use std::fmt::Write;
+
+pub use regalloc::{allocate_registers, RegAlloc, ValueLoc};
 
 /// Supported target architecture & OS descriptors.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -117,6 +121,7 @@ pub fn mangle_symbol(name: &str) -> String {
         "print_text" => "cxw_rt_print_text".into(),
         "println_text" => "cxw_rt_println_text".into(),
         "println_bool" => "cxw_rt_println_bool".into(),
+        "println_f64" => "cxw_rt_println_f64".into(),
         "active_leases" => "cxw_rt_active_leases".into(),
         "rt_argc" => "cxw_rt_argc".into(),
         "rt_argv" => "cxw_rt_argv".into(),
@@ -127,6 +132,9 @@ pub fn mangle_symbol(name: &str) -> String {
         "rt_close" => "cxw_rt_close".into(),
         "rt_load_u8" => "cxw_rt_load_u8".into(),
         "rt_store_u8" => "cxw_rt_store_u8".into(),
+        "rt_load_i64" => "cxw_rt_load_i64".into(),
+        "rt_store_i64" => "cxw_rt_store_i64".into(),
+        "rt_memcpy" => "cxw_rt_memcpy".into(),
         "rt_strlen" => "cxw_rt_strlen".into(),
         "rt_streq" => "cxw_rt_streq".into(),
         "rt_buf_append_byte" => "cxw_rt_buf_append_byte".into(),
@@ -162,6 +170,19 @@ pub fn emit_assembly(module: &IrModule, target: TargetTriple, debug_info: bool) 
         };
     }
 
+    let mut fn_param_is_float: BTreeMap<String, Vec<bool>> = BTreeMap::new();
+    let mut fn_ret_is_float: BTreeMap<String, bool> = BTreeMap::new();
+    // Register runtime float builtin ABI.
+    fn_param_is_float.insert("println_f64".into(), vec![true]);
+    fn_ret_is_float.insert("println_f64".into(), false);
+    for f in &module.functions {
+        fn_param_is_float.insert(
+            f.name.clone(),
+            f.params.iter().map(|(_, _, ty)| ty.is_float()).collect(),
+        );
+        fn_ret_is_float.insert(f.name.clone(), f.ret_ty.is_float());
+    }
+
     let mut emitter = X86Emitter {
         abi: target.abi(),
         target,
@@ -170,6 +191,8 @@ pub fn emit_assembly(module: &IrModule, target: TargetTriple, debug_info: bool) 
         strings: BTreeMap::new(),
         next_str: 0,
         has_main: false,
+        fn_param_is_float,
+        fn_ret_is_float,
     };
 
     emitter.emit_module(module);
@@ -190,6 +213,8 @@ struct X86Emitter {
     strings: BTreeMap<String, u32>,
     next_str: u32,
     has_main: bool,
+    fn_param_is_float: BTreeMap<String, Vec<bool>>,
+    fn_ret_is_float: BTreeMap<String, bool>,
 }
 
 impl X86Emitter {
@@ -267,6 +292,57 @@ impl X86Emitter {
         }
     }
 
+    fn loc_str(loc: ValueLoc) -> String {
+        match loc {
+            ValueLoc::Reg(r) => r.to_string(),
+            ValueLoc::Stack(off) => format!("{}(%rbp)", off),
+        }
+    }
+
+    fn load_val(&mut self, loc: ValueLoc, scratch: &str) {
+        match loc {
+            ValueLoc::Reg(r) if r == scratch => {}
+            ValueLoc::Reg(r) => writeln!(self.out, "    mov {}, {}", r, scratch).unwrap(),
+            ValueLoc::Stack(off) => writeln!(self.out, "    mov {}(%rbp), {}", off, scratch).unwrap(),
+        }
+    }
+
+    fn store_val(&mut self, src_reg: &str, loc: ValueLoc) {
+        match loc {
+            ValueLoc::Reg(r) if r == src_reg => {}
+            ValueLoc::Reg(r) => writeln!(self.out, "    mov {}, {}", src_reg, r).unwrap(),
+            ValueLoc::Stack(off) => writeln!(self.out, "    mov {}, {}(%rbp)", src_reg, off).unwrap(),
+        }
+    }
+
+    fn load_xmm(&mut self, loc: ValueLoc, xmm: &str) {
+        match loc {
+            ValueLoc::Stack(off) => writeln!(self.out, "    movsd {}(%rbp), {}", off, xmm).unwrap(),
+            ValueLoc::Reg(r) => writeln!(self.out, "    movq {}, {}", r, xmm).unwrap(),
+        }
+    }
+
+    fn store_xmm(&mut self, xmm: &str, loc: ValueLoc) {
+        match loc {
+            ValueLoc::Stack(off) => writeln!(self.out, "    movsd {}, {}(%rbp)", xmm, off).unwrap(),
+            ValueLoc::Reg(r) => writeln!(self.out, "    movq {}, {}", xmm, r).unwrap(),
+        }
+    }
+
+    fn emit_epilogue(&mut self, saved_regs: &[&'static str]) {
+        if saved_regs.is_empty() {
+            writeln!(self.out, "    mov %rbp, %rsp").unwrap();
+        } else {
+            let saved_bytes = saved_regs.len() * 8;
+            writeln!(self.out, "    lea -{}(%rbp), %rsp", saved_bytes).unwrap();
+            for reg in saved_regs.iter().rev() {
+                writeln!(self.out, "    pop {}", reg).unwrap();
+            }
+        }
+        writeln!(self.out, "    pop %rbp").unwrap();
+        writeln!(self.out, "    ret").unwrap();
+    }
+
     fn emit_function(&mut self, func: &IrFunction, is_entry: bool) {
         let sym = mangle_symbol(&func.name);
         if is_entry {
@@ -279,61 +355,70 @@ impl X86Emitter {
         }
         writeln!(self.out, "{}:", sym).unwrap();
 
-        // Assign every ValueId and every StackAlloc backing cell an 8-byte stack slot.
-        let mut val_slots: BTreeMap<ValueId, i64> = BTreeMap::new();
-        let mut stack_alloc_slots: BTreeMap<ValueId, i64> = BTreeMap::new();
-        let mut slot_idx = 0i64;
-
-        let mut alloc_slot = || {
-            slot_idx += 1;
-            -slot_idx * 8
-        };
-
-        for (vid, _, _) in &func.params {
-            val_slots.insert(*vid, alloc_slot());
+        let ra = allocate_registers(func);
+        let mut val_types: BTreeMap<ValueId, IrType> = BTreeMap::new();
+        for (vid, _, ty) in &func.params {
+            val_types.insert(*vid, ty.clone());
         }
         for bb in &func.blocks {
             for inst in &bb.insts {
                 if let Some(dst) = inst.dst {
-                    val_slots.entry(dst).or_insert_with(&mut alloc_slot);
-                    if matches!(inst.op, IrOp::StackAlloc { .. }) {
-                        stack_alloc_slots.insert(dst, alloc_slot());
-                    }
+                    val_types.insert(dst, inst.ty.clone());
                 }
             }
         }
 
-        let raw_bytes = (slot_idx as usize) * 8 + self.shadow_space();
-        let frame_bytes = (raw_bytes + 15) & !15;
+        let callee_bytes = ra.used_callee_saved.len() * 8;
+        let raw_bytes = ra.slot_count * 8 + self.shadow_space();
+        // Ensure (callee_bytes + frame_bytes) is 16-byte aligned for SysV64/Win64 calls.
+        let total_aligned = (callee_bytes + raw_bytes + 15) & !15;
+        let frame_bytes = total_aligned.saturating_sub(callee_bytes);
 
         // Function prologue.
         writeln!(self.out, "    push %rbp").unwrap();
         writeln!(self.out, "    mov %rsp, %rbp").unwrap();
+        for reg in &ra.used_callee_saved {
+            writeln!(self.out, "    push {}", reg).unwrap();
+        }
         if frame_bytes > 0 {
             writeln!(self.out, "    sub ${}, %rsp", frame_bytes).unwrap();
         }
 
-        // Spill incoming parameters into their dedicated stack slots.
+        // Move incoming parameters (GPR or XMM) into their allocated locations.
         let arg_regs = self.arg_regs();
-        for (i, (vid, _, _)) in func.params.iter().enumerate() {
-            let off = val_slots[vid];
-            if i < arg_regs.len() {
-                writeln!(self.out, "    mov {}, {}(%rbp)", arg_regs[i], off).unwrap();
+        let xmm_limit = if self.abi == CallingConv::Win64 { 4 } else { 8 };
+        let mut gp_idx = 0usize;
+        let mut fp_idx = 0usize;
+        for (i, (vid, _, ty)) in func.params.iter().enumerate() {
+            let loc = ra.value_loc[vid];
+            if ty.is_float() {
+                if fp_idx < xmm_limit {
+                    self.store_xmm(&format!("%xmm{}", fp_idx), loc);
+                    fp_idx += 1;
+                } else {
+                    let caller_off = 16 + ((i.saturating_sub(arg_regs.len())) as i64) * 8;
+                    writeln!(self.out, "    mov {}(%rbp), %rax", caller_off).unwrap();
+                    self.store_val("%rax", loc);
+                }
+            } else if gp_idx < arg_regs.len() {
+                self.store_val(arg_regs[gp_idx], loc);
+                gp_idx += 1;
             } else {
-                // Caller stack argument offset above saved %rbp + return address.
-                let extra_idx = i - arg_regs.len();
+                let extra_idx = gp_idx - arg_regs.len();
                 let caller_off = 16 + (extra_idx as i64) * 8;
                 writeln!(self.out, "    mov {}(%rbp), %rax", caller_off).unwrap();
-                writeln!(self.out, "    mov %rax, {}(%rbp)", off).unwrap();
+                self.store_val("%rax", loc);
+                gp_idx += 1;
             }
         }
 
+        let ret_is_float = func.ret_ty.is_float();
         for bb in &func.blocks {
             writeln!(self.out, ".L{}_bb{}:", sym, bb.id.0).unwrap();
             for inst in &bb.insts {
-                self.emit_inst(&sym, inst, &val_slots, &stack_alloc_slots);
+                self.emit_inst(&sym, inst, &ra.value_loc, &ra.stack_alloc_slots, &val_types);
             }
-            self.emit_terminator(&sym, &bb.terminator, &val_slots);
+            self.emit_terminator(&sym, &bb.terminator, &ra.value_loc, &ra.used_callee_saved, ret_is_float);
         }
 
         writeln!(self.out).unwrap();
@@ -343,11 +428,12 @@ impl X86Emitter {
         &mut self,
         fn_sym: &str,
         inst: &IrInst,
-        slots: &BTreeMap<ValueId, i64>,
+        locs: &BTreeMap<ValueId, ValueLoc>,
         alloc_slots: &BTreeMap<ValueId, i64>,
+        val_types: &BTreeMap<ValueId, IrType>,
     ) {
         let _ = fn_sym;
-        let dst_off = inst.dst.and_then(|d| slots.get(&d).copied());
+        let dst_loc = inst.dst.and_then(|d| locs.get(&d).copied());
 
         if self.debug_info {
             if let Some(loc) = inst.loc {
@@ -357,96 +443,265 @@ impl X86Emitter {
 
         match &inst.op {
             IrOp::ConstInt(n) => {
-                if let Some(off) = dst_off {
-                    writeln!(self.out, "    movabs ${}, %rax", *n as i64).unwrap();
-                    writeln!(self.out, "    mov %rax, {}(%rbp)", off).unwrap();
+                if let Some(loc) = dst_loc {
+                    let v = *n as i64;
+                    if v == 0 {
+                        match loc {
+                            ValueLoc::Reg(r) => writeln!(self.out, "    xor {}, {}", r, r).unwrap(),
+                            ValueLoc::Stack(off) => writeln!(self.out, "    movq $0, {}(%rbp)", off).unwrap(),
+                        }
+                    } else if let ValueLoc::Reg(r) = loc {
+                        writeln!(self.out, "    movabs ${}, {}", v, r).unwrap();
+                    } else {
+                        writeln!(self.out, "    movabs ${}, %rax", v).unwrap();
+                        self.store_val("%rax", loc);
+                    }
                 }
             }
             IrOp::ConstBool(b) => {
-                if let Some(off) = dst_off {
-                    writeln!(self.out, "    mov ${}, %rax", if *b { 1 } else { 0 }).unwrap();
-                    writeln!(self.out, "    mov %rax, {}(%rbp)", off).unwrap();
+                if let Some(loc) = dst_loc {
+                    let imm = if *b { 1 } else { 0 };
+                    match loc {
+                        ValueLoc::Reg(r) => writeln!(self.out, "    mov ${}, {}", imm, r).unwrap(),
+                        ValueLoc::Stack(off) => writeln!(self.out, "    movq ${}, {}(%rbp)", imm, off).unwrap(),
+                    }
                 }
             }
             IrOp::ConstNone => {
-                if let Some(off) = dst_off {
-                    writeln!(self.out, "    movq $0, {}(%rbp)", off).unwrap();
+                if let Some(loc) = dst_loc {
+                    match loc {
+                        ValueLoc::Reg(r) => writeln!(self.out, "    xor {}, {}", r, r).unwrap(),
+                        ValueLoc::Stack(off) => writeln!(self.out, "    movq $0, {}(%rbp)", off).unwrap(),
+                    }
                 }
             }
             IrOp::ConstText(s) => {
-                if let Some(off) = dst_off {
+                if let Some(loc) = dst_loc {
                     let sid = self.intern_string(s);
-                    writeln!(self.out, "    lea .Lstr_{}(%rip), %rax", sid).unwrap();
-                    writeln!(self.out, "    mov %rax, {}(%rbp)", off).unwrap();
+                    let dst = Self::loc_str(loc);
+                    if matches!(loc, ValueLoc::Reg(_)) {
+                        writeln!(self.out, "    lea .Lstr_{}(%rip), {}", sid, dst).unwrap();
+                    } else {
+                        writeln!(self.out, "    lea .Lstr_{}(%rip), %rax", sid).unwrap();
+                        self.store_val("%rax", loc);
+                    }
                 }
             }
-            IrOp::ConstFloat(_) => {
-                // Float codegen uses SSE2 in a follow-up increment; reserve zero slot honestly.
-                if let Some(off) = dst_off {
-                    writeln!(self.out, "    movq $0, {}(%rbp) # float stub", off).unwrap();
+            IrOp::ConstFloat(raw) => {
+                if let Some(loc) = dst_loc {
+                    let val = parse_float_literal(raw);
+                    let bits = val.to_bits() as i64;
+                    writeln!(self.out, "    movabs ${}, %rax", bits).unwrap();
+                    self.store_val("%rax", loc);
                 }
             }
-            IrOp::Copy(src) | IrOp::Move { src } | IrOp::Cast { src, .. } => {
-                if let Some(off) = dst_off {
-                    writeln!(self.out, "    mov {}(%rbp), %rax", slots[src]).unwrap();
-                    writeln!(self.out, "    mov %rax, {}(%rbp)", off).unwrap();
+            IrOp::Copy(src) | IrOp::Move { src } => {
+                if let Some(loc) = dst_loc {
+                    let sloc = locs[src];
+                    if sloc != loc {
+                        match (sloc, loc) {
+                            (ValueLoc::Reg(sr), ValueLoc::Reg(dr)) => {
+                                writeln!(self.out, "    mov {}, {}", sr, dr).unwrap();
+                            }
+                            (ValueLoc::Reg(sr), ValueLoc::Stack(off)) => {
+                                writeln!(self.out, "    mov {}, {}(%rbp)", sr, off).unwrap();
+                            }
+                            (ValueLoc::Stack(off), ValueLoc::Reg(dr)) => {
+                                writeln!(self.out, "    mov {}(%rbp), {}", off, dr).unwrap();
+                            }
+                            _ => {
+                                self.load_val(sloc, "%rax");
+                                self.store_val("%rax", loc);
+                            }
+                        }
+                    }
+                }
+            }
+            IrOp::Cast { src, target } => {
+                if let Some(loc) = dst_loc {
+                    let sloc = locs[src];
+                    let src_is_float = val_types.get(src).is_some_and(IrType::is_float);
+                    let dst_is_float = target.is_float();
+                    match (src_is_float, dst_is_float) {
+                        (false, true) => {
+                            self.load_val(sloc, "%rax");
+                            writeln!(self.out, "    cvtsi2sd %rax, %xmm0").unwrap();
+                            self.store_xmm("%xmm0", loc);
+                        }
+                        (true, false) => {
+                            self.load_xmm(sloc, "%xmm0");
+                            writeln!(self.out, "    cvttsd2si %xmm0, %rax").unwrap();
+                            self.store_val("%rax", loc);
+                        }
+                        _ => {
+                            self.load_val(sloc, "%rax");
+                            self.store_val("%rax", loc);
+                        }
+                    }
                 }
             }
             IrOp::StackAlloc { .. } => {
-                if let (Some(dst), Some(off)) = (inst.dst, dst_off) {
+                if let (Some(dst), Some(loc)) = (inst.dst, dst_loc) {
                     let backing = alloc_slots[&dst];
-                    writeln!(self.out, "    lea {}(%rbp), %rax", backing).unwrap();
-                    writeln!(self.out, "    mov %rax, {}(%rbp)", off).unwrap();
+                    if let ValueLoc::Reg(r) = loc {
+                        writeln!(self.out, "    lea {}(%rbp), {}", backing, r).unwrap();
+                    } else {
+                        writeln!(self.out, "    lea {}(%rbp), %rax", backing).unwrap();
+                        self.store_val("%rax", loc);
+                    }
                 }
             }
             IrOp::HeapAlloc { .. } => {
-                if let Some(off) = dst_off {
-                    self.emit_call_raw("cxw_rt_heap_alloc", &[ImmediateArg::Const(64)]);
-                    writeln!(self.out, "    mov %rax, {}(%rbp)", off).unwrap();
+                if let Some(loc) = dst_loc {
+                    self.emit_call_raw("cxw_rt_heap_alloc", &[CallArg::Const(64)], false);
+                    self.store_val("%rax", loc);
                 }
             }
             IrOp::Load { ptr } => {
-                if let Some(off) = dst_off {
-                    writeln!(self.out, "    mov {}(%rbp), %rax", slots[ptr]).unwrap();
+                if let Some(loc) = dst_loc {
+                    self.load_val(locs[ptr], "%rax");
                     writeln!(self.out, "    mov (%rax), %rax").unwrap();
-                    writeln!(self.out, "    mov %rax, {}(%rbp)", off).unwrap();
+                    self.store_val("%rax", loc);
                 }
             }
             IrOp::Store { ptr, value } => {
-                writeln!(self.out, "    mov {}(%rbp), %rax", slots[ptr]).unwrap();
-                writeln!(self.out, "    mov {}(%rbp), %rcx", slots[value]).unwrap();
+                self.load_val(locs[ptr], "%rax");
+                self.load_val(locs[value], "%rcx");
                 writeln!(self.out, "    mov %rcx, (%rax)").unwrap();
             }
             IrOp::BorrowShared { src } | IrOp::BorrowMut { src } => {
-                if let Some(off) = dst_off {
-                    writeln!(self.out, "    lea {}(%rbp), %rax", slots[src]).unwrap();
-                    writeln!(self.out, "    mov %rax, {}(%rbp)", off).unwrap();
+                if let Some(loc) = dst_loc {
+                    match locs[src] {
+                        ValueLoc::Stack(off) => {
+                            writeln!(self.out, "    lea {}(%rbp), %rax", off).unwrap();
+                            self.store_val("%rax", loc);
+                        }
+                        ValueLoc::Reg(r) => {
+                            self.store_val(r, loc);
+                        }
+                    }
                 }
             }
             IrOp::UnaryOp { op, src } => {
-                if let Some(off) = dst_off {
-                    writeln!(self.out, "    mov {}(%rbp), %rax", slots[src]).unwrap();
+                if let Some(loc) = dst_loc {
+                    let is_float = inst.ty.is_float()
+                        || val_types.get(src).is_some_and(IrType::is_float);
+                    self.load_val(locs[src], "%rax");
                     match op {
+                        IrUnaryOp::Neg if is_float => {
+                            writeln!(self.out, "    movabs $0x8000000000000000, %rcx").unwrap();
+                            writeln!(self.out, "    xor %rcx, %rax").unwrap();
+                        }
                         IrUnaryOp::Neg => writeln!(self.out, "    neg %rax").unwrap(),
                         IrUnaryOp::Not => writeln!(self.out, "    xor $1, %rax").unwrap(),
                         IrUnaryOp::BitNot => writeln!(self.out, "    not %rax").unwrap(),
                     }
-                    writeln!(self.out, "    mov %rax, {}(%rbp)", off).unwrap();
+                    self.store_val("%rax", loc);
                 }
             }
             IrOp::BinOp { op, lhs, rhs } => {
-                if let Some(off) = dst_off {
-                    writeln!(self.out, "    mov {}(%rbp), %rax", slots[lhs]).unwrap();
-                    writeln!(self.out, "    mov {}(%rbp), %rcx", slots[rhs]).unwrap();
+                if let Some(loc) = dst_loc {
+                    let lhs_is_float = val_types.get(lhs).is_some_and(IrType::is_float);
+                    let rhs_is_float = val_types.get(rhs).is_some_and(IrType::is_float);
+                    if lhs_is_float || rhs_is_float || inst.ty.is_float() {
+                        self.load_xmm(locs[lhs], "%xmm0");
+                        self.load_xmm(locs[rhs], "%xmm1");
+                        match op {
+                            IrBinOp::Add => {
+                                writeln!(self.out, "    addsd %xmm1, %xmm0").unwrap();
+                                self.store_xmm("%xmm0", loc);
+                            }
+                            IrBinOp::Sub => {
+                                writeln!(self.out, "    subsd %xmm1, %xmm0").unwrap();
+                                self.store_xmm("%xmm0", loc);
+                            }
+                            IrBinOp::Mul => {
+                                writeln!(self.out, "    mulsd %xmm1, %xmm0").unwrap();
+                                self.store_xmm("%xmm0", loc);
+                            }
+                            IrBinOp::Div => {
+                                writeln!(self.out, "    divsd %xmm1, %xmm0").unwrap();
+                                self.store_xmm("%xmm0", loc);
+                            }
+                            IrBinOp::Eq => {
+                                writeln!(self.out, "    ucomisd %xmm1, %xmm0").unwrap();
+                                writeln!(self.out, "    sete %al").unwrap();
+                                writeln!(self.out, "    setnp %cl").unwrap();
+                                writeln!(self.out, "    and %cl, %al").unwrap();
+                                writeln!(self.out, "    movzbq %al, %rax").unwrap();
+                                self.store_val("%rax", loc);
+                            }
+                            IrBinOp::NotEq => {
+                                writeln!(self.out, "    ucomisd %xmm1, %xmm0").unwrap();
+                                writeln!(self.out, "    setne %al").unwrap();
+                                writeln!(self.out, "    setp %cl").unwrap();
+                                writeln!(self.out, "    or %cl, %al").unwrap();
+                                writeln!(self.out, "    movzbq %al, %rax").unwrap();
+                                self.store_val("%rax", loc);
+                            }
+                            IrBinOp::Gt => {
+                                writeln!(self.out, "    ucomisd %xmm1, %xmm0").unwrap();
+                                writeln!(self.out, "    seta %al").unwrap();
+                                writeln!(self.out, "    movzbq %al, %rax").unwrap();
+                                self.store_val("%rax", loc);
+                            }
+                            IrBinOp::GtEq => {
+                                writeln!(self.out, "    ucomisd %xmm1, %xmm0").unwrap();
+                                writeln!(self.out, "    setae %al").unwrap();
+                                writeln!(self.out, "    movzbq %al, %rax").unwrap();
+                                self.store_val("%rax", loc);
+                            }
+                            IrBinOp::Lt => {
+                                writeln!(self.out, "    ucomisd %xmm0, %xmm1").unwrap();
+                                writeln!(self.out, "    seta %al").unwrap();
+                                writeln!(self.out, "    movzbq %al, %rax").unwrap();
+                                self.store_val("%rax", loc);
+                            }
+                            IrBinOp::LtEq => {
+                                writeln!(self.out, "    ucomisd %xmm0, %xmm1").unwrap();
+                                writeln!(self.out, "    setae %al").unwrap();
+                                writeln!(self.out, "    movzbq %al, %rax").unwrap();
+                                self.store_val("%rax", loc);
+                            }
+                            _ => {
+                                writeln!(self.out, "    # unsupported float binop {:?}", op).unwrap();
+                                self.store_val("%rax", loc);
+                            }
+                        }
+                        return;
+                    }
+
+                    // Fast register-to-register path when dst is a register and lhs is already in it.
+                    let lloc = locs[lhs];
+                    let rloc = locs[rhs];
+                    match (op, loc) {
+                        (IrBinOp::Add, ValueLoc::Reg(dr)) if lloc == loc && rloc != loc => {
+                            writeln!(self.out, "    add {}, {}", Self::loc_str(rloc), dr).unwrap();
+                            return;
+                        }
+                        (IrBinOp::Sub, ValueLoc::Reg(dr)) if lloc == loc && rloc != loc => {
+                            writeln!(self.out, "    sub {}, {}", Self::loc_str(rloc), dr).unwrap();
+                            return;
+                        }
+                        (IrBinOp::Mul, ValueLoc::Reg(dr)) if lloc == loc && rloc != loc => {
+                            writeln!(self.out, "    imul {}, {}", Self::loc_str(rloc), dr).unwrap();
+                            return;
+                        }
+                        _ => {}
+                    }
+
+                    self.load_val(lloc, "%rax");
                     match op {
-                        IrBinOp::Add => writeln!(self.out, "    add %rcx, %rax").unwrap(),
-                        IrBinOp::Sub => writeln!(self.out, "    sub %rcx, %rax").unwrap(),
-                        IrBinOp::Mul => writeln!(self.out, "    imul %rcx, %rax").unwrap(),
+                        IrBinOp::Add => writeln!(self.out, "    add {}, %rax", Self::loc_str(rloc)).unwrap(),
+                        IrBinOp::Sub => writeln!(self.out, "    sub {}, %rax", Self::loc_str(rloc)).unwrap(),
+                        IrBinOp::Mul => writeln!(self.out, "    imul {}, %rax", Self::loc_str(rloc)).unwrap(),
                         IrBinOp::Div => {
+                            self.load_val(rloc, "%rcx");
                             writeln!(self.out, "    cqo").unwrap();
                             writeln!(self.out, "    idiv %rcx").unwrap();
                         }
                         IrBinOp::Rem => {
+                            self.load_val(rloc, "%rcx");
                             writeln!(self.out, "    cqo").unwrap();
                             writeln!(self.out, "    idiv %rcx").unwrap();
                             writeln!(self.out, "    mov %rdx, %rax").unwrap();
@@ -454,18 +709,27 @@ impl X86Emitter {
                         IrBinOp::Pow => {
                             self.emit_call_raw(
                                 "cxw_rt_pow_i64",
-                                &[ImmediateArg::Slot(slots[lhs]), ImmediateArg::Slot(slots[rhs])],
+                                &[CallArg::Loc(lloc, false), CallArg::Loc(rloc, false)],
+                                false,
                             );
                         }
-                        IrBinOp::Shl => writeln!(self.out, "    shl %cl, %rax").unwrap(),
-                        IrBinOp::Shr => writeln!(self.out, "    sar %cl, %rax").unwrap(),
+                        IrBinOp::Shl => {
+                            self.load_val(rloc, "%rcx");
+                            writeln!(self.out, "    shl %cl, %rax").unwrap();
+                        }
+                        IrBinOp::Shr => {
+                            self.load_val(rloc, "%rcx");
+                            writeln!(self.out, "    sar %cl, %rax").unwrap();
+                        }
                         IrBinOp::BitAnd | IrBinOp::And => {
-                            writeln!(self.out, "    and %rcx, %rax").unwrap()
+                            writeln!(self.out, "    and {}, %rax", Self::loc_str(rloc)).unwrap()
                         }
                         IrBinOp::BitOr | IrBinOp::Or => {
-                            writeln!(self.out, "    or %rcx, %rax").unwrap()
+                            writeln!(self.out, "    or {}, %rax", Self::loc_str(rloc)).unwrap()
                         }
-                        IrBinOp::BitXor => writeln!(self.out, "    xor %rcx, %rax").unwrap(),
+                        IrBinOp::BitXor => {
+                            writeln!(self.out, "    xor {}, %rax", Self::loc_str(rloc)).unwrap()
+                        }
                         IrBinOp::Eq
                         | IrBinOp::NotEq
                         | IrBinOp::Lt
@@ -481,82 +745,109 @@ impl X86Emitter {
                                 IrBinOp::GtEq => "ge",
                                 _ => unreachable!(),
                             };
-                            writeln!(self.out, "    cmp %rcx, %rax").unwrap();
+                            writeln!(self.out, "    cmp {}, %rax", Self::loc_str(rloc)).unwrap();
                             writeln!(self.out, "    set{} %al", cc).unwrap();
                             writeln!(self.out, "    movzbq %al, %rax").unwrap();
                         }
                     }
-                    writeln!(self.out, "    mov %rax, {}(%rbp)", off).unwrap();
+                    self.store_val("%rax", loc);
                 }
             }
             IrOp::ArenaEnter { arena_id, size } => {
                 let sz_arg = match size {
-                    Some(v) => ImmediateArg::Slot(slots[v]),
-                    None => ImmediateArg::Const(4096),
+                    Some(v) => CallArg::Loc(locs[v], false),
+                    None => CallArg::Const(4096),
                 };
                 self.emit_call_raw(
                     "cxw_rt_arena_enter",
-                    &[sz_arg, ImmediateArg::Const(*arena_id as i64)],
+                    &[sz_arg, CallArg::Const(*arena_id as i64)],
+                    false,
                 );
-                if let Some(off) = dst_off {
-                    writeln!(self.out, "    mov %rax, {}(%rbp)", off).unwrap();
+                if let Some(loc) = dst_loc {
+                    self.store_val("%rax", loc);
                 }
             }
             IrOp::ArenaAlloc { arena, size } => {
                 self.emit_call_raw(
                     "cxw_rt_arena_alloc",
-                    &[ImmediateArg::Slot(slots[arena]), ImmediateArg::Slot(slots[size])],
+                    &[CallArg::Loc(locs[arena], false), CallArg::Loc(locs[size], false)],
+                    false,
                 );
-                if let Some(off) = dst_off {
-                    writeln!(self.out, "    mov %rax, {}(%rbp)", off).unwrap();
+                if let Some(loc) = dst_loc {
+                    self.store_val("%rax", loc);
                 }
             }
             IrOp::ArenaReset { arena } => {
-                self.emit_call_raw("cxw_rt_arena_reset", &[ImmediateArg::Slot(slots[arena])]);
+                self.emit_call_raw("cxw_rt_arena_reset", &[CallArg::Loc(locs[arena], false)], false);
             }
             IrOp::LeaseAcquire { resource } => {
-                self.emit_call_raw("cxw_rt_lease_acquire", &[ImmediateArg::Slot(slots[resource])]);
-                if let Some(off) = dst_off {
-                    writeln!(self.out, "    mov %rax, {}(%rbp)", off).unwrap();
+                self.emit_call_raw("cxw_rt_lease_acquire", &[CallArg::Loc(locs[resource], false)], false);
+                if let Some(loc) = dst_loc {
+                    self.store_val("%rax", loc);
                 }
             }
             IrOp::LeaseRelease { lease } => {
-                self.emit_call_raw("cxw_rt_lease_release", &[ImmediateArg::Slot(slots[lease])]);
+                self.emit_call_raw("cxw_rt_lease_release", &[CallArg::Loc(locs[lease], false)], false);
             }
             IrOp::Call { callee, args } => {
-                let imm_args: Vec<ImmediateArg> =
-                    args.iter().map(|v| ImmediateArg::Slot(slots[v])).collect();
+                let param_floats = self.fn_param_is_float.get(callee).cloned();
+                let call_args: Vec<CallArg> = args
+                    .iter()
+                    .enumerate()
+                    .map(|(idx, v)| {
+                        let is_fp = param_floats
+                            .as_ref()
+                            .and_then(|pf| pf.get(idx).copied())
+                            .unwrap_or_else(|| val_types.get(v).is_some_and(IrType::is_float));
+                        CallArg::Loc(locs[v], is_fp)
+                    })
+                    .collect();
+                let ret_fp = self
+                    .fn_ret_is_float
+                    .get(callee)
+                    .copied()
+                    .unwrap_or_else(|| inst.ty.is_float());
                 let target_sym = mangle_symbol(callee);
-                self.emit_call_raw(&target_sym, &imm_args);
-                if let Some(off) = dst_off {
-                    writeln!(self.out, "    mov %rax, {}(%rbp)", off).unwrap();
+                self.emit_call_raw(&target_sym, &call_args, ret_fp);
+                if let Some(loc) = dst_loc {
+                    if ret_fp {
+                        self.store_xmm("%xmm0", loc);
+                    } else {
+                        self.store_val("%rax", loc);
+                    }
                 }
             }
             IrOp::ExternCall { callee, args, .. } => {
-                let imm_args: Vec<ImmediateArg> =
-                    args.iter().map(|v| ImmediateArg::Slot(slots[v])).collect();
+                let call_args: Vec<CallArg> = args
+                    .iter()
+                    .map(|v| CallArg::Loc(locs[v], val_types.get(v).is_some_and(IrType::is_float)))
+                    .collect();
+                let ret_fp = inst.ty.is_float();
                 let short = callee.rsplit("::").next().unwrap_or(callee);
-                self.emit_call_raw(short, &imm_args);
-                if let Some(off) = dst_off {
-                    writeln!(self.out, "    mov %rax, {}(%rbp)", off).unwrap();
+                self.emit_call_raw(short, &call_args, ret_fp);
+                if let Some(loc) = dst_loc {
+                    if ret_fp {
+                        self.store_xmm("%xmm0", loc);
+                    } else {
+                        self.store_val("%rax", loc);
+                    }
                 }
             }
             IrOp::Drop { .. } => {
-                // Inline/text literals are static or stack-scoped in Phase 4 baseline.
                 writeln!(self.out, "    # deterministic drop").unwrap();
             }
             IrOp::FieldAddr { base, .. } => {
-                if let Some(off) = dst_off {
-                    writeln!(self.out, "    mov {}(%rbp), %rax", slots[base]).unwrap();
-                    writeln!(self.out, "    mov %rax, {}(%rbp)", off).unwrap();
+                if let Some(loc) = dst_loc {
+                    self.load_val(locs[base], "%rax");
+                    self.store_val("%rax", loc);
                 }
             }
             IrOp::IndexAddr { base, index } => {
-                if let Some(off) = dst_off {
-                    writeln!(self.out, "    mov {}(%rbp), %rax", slots[base]).unwrap();
-                    writeln!(self.out, "    mov {}(%rbp), %rcx", slots[index]).unwrap();
+                if let Some(loc) = dst_loc {
+                    self.load_val(locs[base], "%rax");
+                    self.load_val(locs[index], "%rcx");
                     writeln!(self.out, "    lea (%rax, %rcx, 8), %rax").unwrap();
-                    writeln!(self.out, "    mov %rax, {}(%rbp)", off).unwrap();
+                    self.store_val("%rax", loc);
                 }
             }
             IrOp::GpuAlloc { .. }
@@ -566,39 +857,44 @@ impl X86Emitter {
             | IrOp::GpuLaunch { .. }
             | IrOp::GpuSync
             | IrOp::Phi(_) => {
-                writeln!(self.out, "    # unhandled IR op in Phase 4 CPU baseline").unwrap();
+                writeln!(self.out, "    # unhandled IR op in CPU backend").unwrap();
             }
         }
     }
 
-    fn emit_call_raw(&mut self, sym: &str, args: &[ImmediateArg]) {
+    fn emit_call_raw(&mut self, sym: &str, args: &[CallArg], _ret_float: bool) {
         let arg_regs = self.arg_regs();
-        let extra = args.len().saturating_sub(arg_regs.len());
+        let xmm_limit = if self.abi == CallingConv::Win64 { 4 } else { 8 };
+        let mut gp_args: Vec<&CallArg> = Vec::new();
+        let mut fp_args: Vec<&CallArg> = Vec::new();
+        for arg in args {
+            match arg {
+                CallArg::Loc(_, true) => fp_args.push(arg),
+                _ => gp_args.push(arg),
+            }
+        }
+        let extra = gp_args.len().saturating_sub(arg_regs.len())
+            + fp_args.len().saturating_sub(xmm_limit);
         let pad = if extra % 2 == 1 { 8 } else { 0 };
         if pad > 0 {
             writeln!(self.out, "    sub ${}, %rsp", pad).unwrap();
         }
-        // Push extra args right-to-left.
-        for arg in args.iter().skip(arg_regs.len()).rev() {
+        for arg in gp_args.iter().skip(arg_regs.len()).rev() {
             match arg {
-                ImmediateArg::Slot(off) => {
-                    writeln!(self.out, "    pushq {}(%rbp)", off).unwrap();
-                }
-                ImmediateArg::Const(n) => {
-                    writeln!(self.out, "    pushq ${}", n).unwrap();
-                }
+                CallArg::Loc(loc, _) => writeln!(self.out, "    pushq {}", Self::loc_str(*loc)).unwrap(),
+                CallArg::Const(n) => writeln!(self.out, "    pushq ${}", n).unwrap(),
             }
         }
-        // Load register args.
-        for (i, arg) in args.iter().take(arg_regs.len()).enumerate() {
+        for (i, arg) in gp_args.iter().take(arg_regs.len()).enumerate() {
             let reg = arg_regs[i];
             match arg {
-                ImmediateArg::Slot(off) => {
-                    writeln!(self.out, "    mov {}(%rbp), {}", off, reg).unwrap();
-                }
-                ImmediateArg::Const(n) => {
-                    writeln!(self.out, "    mov ${}, {}", n, reg).unwrap();
-                }
+                CallArg::Loc(loc, _) => self.load_val(*loc, reg),
+                CallArg::Const(n) => writeln!(self.out, "    mov ${}, {}", n, reg).unwrap(),
+            }
+        }
+        for (i, arg) in fp_args.iter().take(xmm_limit).enumerate() {
+            if let CallArg::Loc(loc, _) = arg {
+                self.load_xmm(*loc, &format!("%xmm{}", i));
             }
         }
         writeln!(self.out, "    call {}", sym).unwrap();
@@ -612,20 +908,28 @@ impl X86Emitter {
         &mut self,
         fn_sym: &str,
         term: &Terminator,
-        slots: &BTreeMap<ValueId, i64>,
+        locs: &BTreeMap<ValueId, ValueLoc>,
+        saved_regs: &[&'static str],
+        ret_is_float: bool,
     ) {
         match term {
             Terminator::Br(target) => {
                 writeln!(self.out, "    jmp .L{}_bb{}", fn_sym, target.0).unwrap();
             }
             Terminator::CondBr { cond, then_bb, else_bb } => {
-                writeln!(self.out, "    mov {}(%rbp), %rax", slots[cond]).unwrap();
-                writeln!(self.out, "    test %rax, %rax").unwrap();
+                let c = locs[cond];
+                match c {
+                    ValueLoc::Reg(r) => writeln!(self.out, "    test {}, {}", r, r).unwrap(),
+                    ValueLoc::Stack(off) => {
+                        writeln!(self.out, "    mov {}(%rbp), %rax", off).unwrap();
+                        writeln!(self.out, "    test %rax, %rax").unwrap();
+                    }
+                }
                 writeln!(self.out, "    jnz .L{}_bb{}", fn_sym, then_bb.0).unwrap();
                 writeln!(self.out, "    jmp .L{}_bb{}", fn_sym, else_bb.0).unwrap();
             }
             Terminator::Switch { scrutinee, cases, default } => {
-                writeln!(self.out, "    mov {}(%rbp), %rax", slots[scrutinee]).unwrap();
+                self.load_val(locs[scrutinee], "%rax");
                 for (val, bb) in cases {
                     writeln!(self.out, "    cmp ${}, %rax", *val as i64).unwrap();
                     writeln!(self.out, "    je .L{}_bb{}", fn_sym, bb.0).unwrap();
@@ -633,22 +937,20 @@ impl X86Emitter {
                 writeln!(self.out, "    jmp .L{}_bb{}", fn_sym, default.0).unwrap();
             }
             Terminator::Ret(Some(val)) => {
-                writeln!(self.out, "    mov {}(%rbp), %rax", slots[val]).unwrap();
-                writeln!(self.out, "    mov %rbp, %rsp").unwrap();
-                writeln!(self.out, "    pop %rbp").unwrap();
-                writeln!(self.out, "    ret").unwrap();
+                if ret_is_float {
+                    self.load_xmm(locs[val], "%xmm0");
+                } else {
+                    self.load_val(locs[val], "%rax");
+                }
+                self.emit_epilogue(saved_regs);
             }
             Terminator::Ret(None) => {
                 writeln!(self.out, "    xor %rax, %rax").unwrap();
-                writeln!(self.out, "    mov %rbp, %rsp").unwrap();
-                writeln!(self.out, "    pop %rbp").unwrap();
-                writeln!(self.out, "    ret").unwrap();
+                self.emit_epilogue(saved_regs);
             }
             Terminator::FailRet(val) => {
-                writeln!(self.out, "    mov {}(%rbp), %rax", slots[val]).unwrap();
-                writeln!(self.out, "    mov %rbp, %rsp").unwrap();
-                writeln!(self.out, "    pop %rbp").unwrap();
-                writeln!(self.out, "    ret").unwrap();
+                self.load_val(locs[val], "%rax");
+                self.emit_epilogue(saved_regs);
             }
             Terminator::Unreachable => {
                 writeln!(self.out, "    ud2").unwrap();
@@ -657,9 +959,20 @@ impl X86Emitter {
     }
 }
 
-enum ImmediateArg {
-    Slot(i64),
+enum CallArg {
+    Loc(ValueLoc, bool),
     Const(i64),
+}
+
+fn parse_float_literal(raw: &str) -> f64 {
+    let cleaned = raw.replace('_', "");
+    if let Some(s) = cleaned.strip_suffix("f32") {
+        s.parse::<f32>().unwrap_or(0.0) as f64
+    } else if let Some(s) = cleaned.strip_suffix("f64") {
+        s.parse::<f64>().unwrap_or(0.0)
+    } else {
+        cleaned.parse::<f64>().unwrap_or(0.0)
+    }
 }
 
 fn asm_escape(s: &str) -> String {
@@ -720,7 +1033,52 @@ mod tests {
         assert!(!out.diagnostics.has_errors());
         assert!(out.assembly.contains("mov %rcx,"));
         assert!(out.assembly.contains("mov %rdx,"));
-        assert!(out.assembly.contains("sub $64, %rsp")); // 24B slots + 32B Win64 shadow aligned to 64
+        // Shadow space (32B) aligned with saved callee-saved regs (3 * 8 = 24B -> total 64B -> sub $40).
+        assert!(out.assembly.contains("push %rbx"));
+        assert!(out.assembly.contains("sub $40, %rsp"));
+    }
+
+    #[test]
+    fn sse2_float_codegen_emits_addsd_and_nan_safe_ucomisd() {
+        let module = IrModule {
+            format_version: "0.1",
+            functions: vec![IrFunction {
+                name: "demo::fmath".into(),
+                is_gpu_kernel: false,
+                params: vec![
+                    (ValueId(0), "x".into(), IrType::F64),
+                    (ValueId(1), "y".into(), IrType::F64),
+                ],
+                ret_ty: IrType::Bool,
+                effects: Vec::new(),
+                next_val: 4,
+                blocks: vec![BasicBlock {
+                    id: BlockId(0),
+                    label: "entry".into(),
+                    insts: vec![
+                        IrInst {
+                            dst: Some(ValueId(2)),
+                            ty: IrType::F64,
+                            op: IrOp::BinOp { op: IrBinOp::Add, lhs: ValueId(0), rhs: ValueId(1) },
+                            loc: None,
+                        },
+                        IrInst {
+                            dst: Some(ValueId(3)),
+                            ty: IrType::Bool,
+                            op: IrOp::BinOp { op: IrBinOp::Eq, lhs: ValueId(2), rhs: ValueId(0) },
+                            loc: None,
+                        },
+                    ],
+                    terminator: Terminator::Ret(Some(ValueId(3))),
+                }],
+            }],
+        };
+        let out = emit_assembly(&module, TargetTriple::LinuxX86_64, false);
+        assert!(!out.diagnostics.has_errors());
+        assert!(out.assembly.contains("movsd %xmm0,"));
+        assert!(out.assembly.contains("addsd %xmm1, %xmm0"));
+        assert!(out.assembly.contains("ucomisd %xmm1, %xmm0"));
+        assert!(out.assembly.contains("setnp %cl"));
     }
 
     #[test]

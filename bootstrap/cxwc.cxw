@@ -1,12 +1,21 @@
--- CXW Core-Subset Self-Hosted Compiler (written 100% in CXW)
--- Reads a .cxw source file from argv[1], parses the core subset:
---   - optional 'unit <path>' and '--' comments
---   - 'op main() -> i32'
---   - 'println_text("...")' statements
---   - 'give <int> [(+|-|*) <int>]' return statement
--- Emits real runnable x86-64 AT&T GAS assembly to argv[2] using Linux syscalls.
--- Zero libc, zero Rust runtime, zero Python.
+-- CXW Core-Subset Self-Hosted Compiler v2 (written 100% in CXW)
+-- Dogfoods CXW's own growable std.collections.byte_buf and std.collections.vec_i64!
+-- Reads an arbitrary-size .cxw source file from argv[1] via Linux syscalls,
+-- compiles the imperative CXW subset:
+--   - unit <path> and '--' comments
+--   - op main() -> i32
+--   - bind / var local variables (real stack frame slots)
+--   - =, +=, -= assignments
+--   - println_text("...") and println_i64(<expr>)
+--   - nested when <cond> / else blocks (4-space indentation stack)
+--   - nested loop while <cond> blocks (4-space indentation stack)
+--   - give <expr>
+--   - expressions: integer literals, locals, +, -, *, <, <=, >, >=, ==, !=
+-- Emits runnable x86-64 AT&T GAS assembly to argv[2] (zero libc, zero Rust, zero Python).
 unit bootstrap.cxwc
+
+use std.collections.byte_buf
+use std.collections.vec_i64
 
 op is_space(ch: i64) -> bool
     give ch == 32 or ch == 9 or ch == 13 or ch == 10
@@ -23,30 +32,15 @@ op is_alpha(ch: i64) -> bool
 op is_alnum(ch: i64) -> bool
     give is_alpha(ch) or is_digit(ch)
 
-op skip_ws_and_comments(src: i64, len: i64, start: i64) -> i64
-    var i: i64 = start
-    loop while i < len
-        bind ch: i64 = rt_load_u8(src, i)
-        when is_space(ch)
-            i += 1
-        else when ch == 45 and (i + 1) < len and rt_load_u8(src, i + 1) == 45
-            loop while i < len and rt_load_u8(src, i) != 10
-                i += 1
-        else
-            stop
-    give i
-
-op skip_to_eol(src: i64, len: i64, start: i64) -> i64
-    var i: i64 = start
-    loop while i < len and rt_load_u8(src, i) != 10
-        i += 1
-    when i < len
-        i += 1
-    give i
-
 op skip_h_space(src: i64, len: i64, start: i64) -> i64
     var i: i64 = start
     loop while i < len and is_h_space(rt_load_u8(src, i))
+        i += 1
+    give i
+
+op line_end(src: i64, len: i64, start: i64) -> i64
+    var i: i64 = start
+    loop while i < len and rt_load_u8(src, i) != 10
         i += 1
     give i
 
@@ -56,15 +50,31 @@ op read_ident_end(src: i64, len: i64, start: i64) -> i64
         i += 1
     give i
 
-op eq_kw_give(src: i64, s: i64, e: i64) -> bool
+op slice_eq_slice(src: i64, s1: i64, l1: i64, s2: i64, l2: i64) -> bool
+    when l1 != l2
+        give false
+    var i: i64 = 0
+    loop while i < l1
+        when rt_load_u8(src, s1 + i) != rt_load_u8(src, s2 + i)
+            give false
+        i += 1
+    give true
+
+op eq_4(src: i64, s: i64, e: i64, c0: i64, c1: i64, c2: i64, c3: i64) -> bool
     when (e - s) != 4
         give false
-    give rt_load_u8(src, s) == 103 and rt_load_u8(src, s + 1) == 105 and rt_load_u8(src, s + 2) == 118 and rt_load_u8(src, s + 3) == 101
+    give rt_load_u8(src, s) == c0 and rt_load_u8(src, s + 1) == c1 and rt_load_u8(src, s + 2) == c2 and rt_load_u8(src, s + 3) == c3
 
 op eq_kw_unit(src: i64, s: i64, e: i64) -> bool
-    when (e - s) != 4
+    give eq_4(src, s, e, 117, 110, 105, 116)
+
+op eq_kw_bind(src: i64, s: i64, e: i64) -> bool
+    give eq_4(src, s, e, 98, 105, 110, 100)
+
+op eq_kw_var(src: i64, s: i64, e: i64) -> bool
+    when (e - s) != 3
         give false
-    give rt_load_u8(src, s) == 117 and rt_load_u8(src, s + 1) == 110 and rt_load_u8(src, s + 2) == 105 and rt_load_u8(src, s + 3) == 116
+    give rt_load_u8(src, s) == 118 and rt_load_u8(src, s + 1) == 97 and rt_load_u8(src, s + 2) == 114
 
 op eq_kw_op(src: i64, s: i64, e: i64) -> bool
     when (e - s) != 2
@@ -72,9 +82,19 @@ op eq_kw_op(src: i64, s: i64, e: i64) -> bool
     give rt_load_u8(src, s) == 111 and rt_load_u8(src, s + 1) == 112
 
 op eq_kw_main(src: i64, s: i64, e: i64) -> bool
-    when (e - s) != 4
-        give false
-    give rt_load_u8(src, s) == 109 and rt_load_u8(src, s + 1) == 97 and rt_load_u8(src, s + 2) == 105 and rt_load_u8(src, s + 3) == 110
+    give eq_4(src, s, e, 109, 97, 105, 110)
+
+op eq_kw_give(src: i64, s: i64, e: i64) -> bool
+    give eq_4(src, s, e, 103, 105, 118, 101)
+
+op eq_kw_when(src: i64, s: i64, e: i64) -> bool
+    give eq_4(src, s, e, 119, 104, 101, 110)
+
+op eq_kw_else(src: i64, s: i64, e: i64) -> bool
+    give eq_4(src, s, e, 101, 108, 115, 101)
+
+op eq_kw_loop(src: i64, s: i64, e: i64) -> bool
+    give eq_4(src, s, e, 108, 111, 111, 112)
 
 op eq_kw_println_text(src: i64, s: i64, e: i64) -> bool
     when (e - s) != 12
@@ -84,42 +104,140 @@ op eq_kw_println_text(src: i64, s: i64, e: i64) -> bool
     bind c2: bool = rt_load_u8(src, s + 8) == 116 and rt_load_u8(src, s + 9) == 101 and rt_load_u8(src, s + 10) == 120 and rt_load_u8(src, s + 11) == 116
     give c0 and c1 and c2
 
-op parse_i64(src: i64, len: i64, start: i64, out_pos: i64) -> i64
-    var i: i64 = skip_h_space(src, len, start)
-    var neg: bool = false
-    when i < len and rt_load_u8(src, i) == 45
-        neg = true
-        i += 1
-    var acc: i64 = 0
-    loop while i < len and is_digit(rt_load_u8(src, i))
-        acc = acc * 10 + (rt_load_u8(src, i) - 48)
-        i += 1
-    when neg
-        acc = 0 - acc
-    -- Encode end cursor cleanly using 3 little-endian base-256 bytes in out_pos
-    bind b0: i64 = i % 256
-    bind r1: i64 = i / 256
-    bind b1: i64 = r1 % 256
-    bind r2: i64 = r1 / 256
-    bind b2: i64 = r2 % 256
-    rt_store_u8(out_pos, 0, b0)
-    rt_store_u8(out_pos, 1, b1)
-    rt_store_u8(out_pos, 2, b2)
-    give acc
+op eq_kw_println_i64(src: i64, s: i64, e: i64) -> bool
+    when (e - s) != 11
+        give false
+    bind c0: bool = rt_load_u8(src, s) == 112 and rt_load_u8(src, s + 1) == 114 and rt_load_u8(src, s + 2) == 105 and rt_load_u8(src, s + 3) == 110
+    bind c1: bool = rt_load_u8(src, s + 4) == 116 and rt_load_u8(src, s + 5) == 108 and rt_load_u8(src, s + 6) == 110 and rt_load_u8(src, s + 7) == 95
+    bind c2: bool = rt_load_u8(src, s + 8) == 105 and rt_load_u8(src, s + 9) == 54 and rt_load_u8(src, s + 10) == 52
+    give c0 and c1 and c2
 
-op load_pos(pos_buf: i64) -> i64
-    bind b0: i64 = rt_load_u8(pos_buf, 0)
-    bind b1: i64 = rt_load_u8(pos_buf, 1)
-    bind b2: i64 = rt_load_u8(pos_buf, 2)
-    give b0 + b1 * 256 + b2 * 65536
+op sym_find(src: i64, starts: i64, lens: i64, name_s: i64, name_l: i64) -> i64
+    bind count: i64 = vec_i64.vec_len(starts)
+    var i: i64 = count - 1
+    loop while i >= 0
+        when slice_eq_slice(src, vec_i64.vec_get(starts, i), vec_i64.vec_get(lens, i), name_s, name_l)
+            give i
+        i -= 1
+    give -1
 
-op append_slice(dst: i64, dst_len: i64, src: i64, s: i64, e: i64) -> i64
-    var out_len: i64 = dst_len
-    var i: i64 = s
-    loop while i < e
-        out_len = rt_buf_append_byte(dst, out_len, rt_load_u8(src, i))
-        i += 1
-    give out_len
+op sym_add(starts: i64, lens: i64, name_s: i64, name_l: i64) -> i64
+    bind idx: i64 = vec_i64.vec_len(starts)
+    vec_i64.vec_push(starts, name_s)
+    vec_i64.vec_push(lens, name_l)
+    give idx
+
+op sym_offset(idx: i64) -> i64
+    give (idx + 1) * 8
+
+op store_cursor(pos_buf: i64, pos: i64) -> ()
+    rt_store_i64(pos_buf, 0, pos)
+
+op load_cursor(pos_buf: i64) -> i64
+    give rt_load_i64(pos_buf, 0)
+
+-- Emits assembly leaving atom value (int literal or local variable) in target register (`reg` = "%rax" or "%rcx").
+op emit_atom(src: i64, eol: i64, start: i64, reg: text, text_buf: i64, starts: i64, lens: i64, pos_buf: i64) -> bool
+    var i: i64 = skip_h_space(src, eol, start)
+    when i >= eol
+        give false
+    bind ch: i64 = rt_load_u8(src, i)
+    when is_digit(ch) or (ch == 45 and (i + 1) < eol and is_digit(rt_load_u8(src, i + 1)))
+        var neg: bool = false
+        when ch == 45
+            neg = true
+            i += 1
+        var acc: i64 = 0
+        loop while i < eol and is_digit(rt_load_u8(src, i))
+            acc = acc * 10 + (rt_load_u8(src, i) - 48)
+            i += 1
+        when neg
+            acc = 0 - acc
+        byte_buf.sbuf_append_cstr(text_buf, "    movabs $")
+        byte_buf.sbuf_append_i64(text_buf, acc)
+        byte_buf.sbuf_append_cstr(text_buf, ", ")
+        byte_buf.sbuf_append_cstr(text_buf, reg)
+        byte_buf.sbuf_append_cstr(text_buf, "\n")
+        store_cursor(pos_buf, i)
+        give true
+    when is_alpha(ch)
+        bind id_e: i64 = read_ident_end(src, eol, i)
+        bind idx: i64 = sym_find(src, starts, lens, i, id_e - i)
+        when idx < 0
+            give false
+        byte_buf.sbuf_append_cstr(text_buf, "    mov -")
+        byte_buf.sbuf_append_i64(text_buf, sym_offset(idx))
+        byte_buf.sbuf_append_cstr(text_buf, "(%rbp), ")
+        byte_buf.sbuf_append_cstr(text_buf, reg)
+        byte_buf.sbuf_append_cstr(text_buf, "\n")
+        store_cursor(pos_buf, id_e)
+        give true
+    give false
+
+-- Emits expression: <atom> [(+|-|*|<|<=|>|>=|==|!=) <atom>] into %rax.
+op emit_expr(src: i64, eol: i64, start: i64, text_buf: i64, starts: i64, lens: i64, pos_buf: i64) -> bool
+    when !emit_atom(src, eol, start, "%rax", text_buf, starts, lens, pos_buf)
+        give false
+    var j: i64 = skip_h_space(src, eol, load_cursor(pos_buf))
+    when j >= eol
+        give true
+    bind c0: i64 = rt_load_u8(src, j)
+    var c1: i64 = 0
+    when (j + 1) < eol
+        c1 = rt_load_u8(src, j + 1)
+
+    -- Two-character comparisons: <=, >=, ==, !=
+    when (c0 == 60 and c1 == 61) or (c0 == 62 and c1 == 61) or (c0 == 61 and c1 == 61) or (c0 == 33 and c1 == 61)
+        when !emit_atom(src, eol, j + 2, "%rcx", text_buf, starts, lens, pos_buf)
+            give false
+        byte_buf.sbuf_append_cstr(text_buf, "    cmp %rcx, %rax\n")
+        when c0 == 60
+            byte_buf.sbuf_append_cstr(text_buf, "    setle %al\n")
+        else when c0 == 62
+            byte_buf.sbuf_append_cstr(text_buf, "    setge %al\n")
+        else when c0 == 61
+            byte_buf.sbuf_append_cstr(text_buf, "    sete %al\n")
+        else
+            byte_buf.sbuf_append_cstr(text_buf, "    setne %al\n")
+        byte_buf.sbuf_append_cstr(text_buf, "    movzbq %al, %rax\n")
+        give true
+
+    -- Single-character ops: +, -, *, <, >
+    when c0 == 43 or c0 == 45 or c0 == 42 or c0 == 60 or c0 == 62
+        when !emit_atom(src, eol, j + 1, "%rcx", text_buf, starts, lens, pos_buf)
+            give false
+        when c0 == 43
+            byte_buf.sbuf_append_cstr(text_buf, "    add %rcx, %rax\n")
+        else when c0 == 45
+            byte_buf.sbuf_append_cstr(text_buf, "    sub %rcx, %rax\n")
+        else when c0 == 42
+            byte_buf.sbuf_append_cstr(text_buf, "    imul %rcx, %rax\n")
+        else when c0 == 60
+            byte_buf.sbuf_append_cstr(text_buf, "    cmp %rcx, %rax\n    setl %al\n    movzbq %al, %rax\n")
+        else
+            byte_buf.sbuf_append_cstr(text_buf, "    cmp %rcx, %rax\n    setg %al\n    movzbq %al, %rax\n")
+        give true
+
+    give true
+
+op close_block_label(kind: i64, id: i64, text_buf: i64) -> ()
+    when kind == 0
+        -- when block without else
+        byte_buf.sbuf_append_cstr(text_buf, ".Lcxwc_else_")
+        byte_buf.sbuf_append_i64(text_buf, id)
+        byte_buf.sbuf_append_cstr(text_buf, ":\n")
+    else when kind == 2
+        -- else block closing
+        byte_buf.sbuf_append_cstr(text_buf, ".Lcxwc_end_")
+        byte_buf.sbuf_append_i64(text_buf, id)
+        byte_buf.sbuf_append_cstr(text_buf, ":\n")
+    else when kind == 3
+        -- loop while block closing
+        byte_buf.sbuf_append_cstr(text_buf, "    jmp .Lcxwc_lhead_")
+        byte_buf.sbuf_append_i64(text_buf, id)
+        byte_buf.sbuf_append_cstr(text_buf, "\n.Lcxwc_lend_")
+        byte_buf.sbuf_append_i64(text_buf, id)
+        byte_buf.sbuf_append_cstr(text_buf, ":\n")
 
 op main() -> i32
     when rt_argc() < 3
@@ -134,137 +252,236 @@ op main() -> i32
         println_text("error: cannot open input .cxw file")
         give 1
 
-    bind src_cap: i64 = 65536
-    bind src: i64 = rt_heap_alloc(src_cap)
-    bind text_buf: i64 = rt_heap_alloc(65536)
-    bind ro_buf: i64 = rt_heap_alloc(65536)
-    bind pos_buf: i64 = rt_heap_alloc(16)
-
-    bind src_len: i64 = rt_read(in_fd, src, src_cap - 1)
+    -- Read entire source file into a dynamically growable ByteBuf.
+    bind src_buf: i64 = byte_buf.sbuf_new(4096)
+    bind chunk: i64 = rt_heap_alloc(4096)
+    loop while true
+        bind got: i64 = rt_read(in_fd, chunk, 4096)
+        when got <= 0
+            stop
+        byte_buf.sbuf_append_slice(src_buf, chunk, 0, got)
     rt_close(in_fd)
+    rt_heap_free(chunk)
+
+    bind src: i64 = byte_buf.sbuf_ptr(src_buf)
+    bind src_len: i64 = byte_buf.sbuf_len(src_buf)
     when src_len <= 0
         println_text("error: input file is empty or unreadable")
-        rt_heap_free(src)
-        rt_heap_free(text_buf)
-        rt_heap_free(ro_buf)
-        rt_heap_free(pos_buf)
+        byte_buf.sbuf_free(src_buf)
         give 1
-    rt_store_u8(src, src_len, 0)
 
-    var tlen: i64 = 0
-    var rlen: i64 = 0
+    bind text_buf: i64 = byte_buf.sbuf_new(4096)
+    bind ro_buf: i64 = byte_buf.sbuf_new(1024)
+    bind sym_starts: i64 = vec_i64.vec_new(16)
+    bind sym_lens: i64 = vec_i64.vec_new(16)
+    bind blk_kinds: i64 = vec_i64.vec_new(16)
+    bind blk_ids: i64 = vec_i64.vec_new(16)
+    bind blk_indents: i64 = vec_i64.vec_new(16)
+    bind pos_buf: i64 = rt_heap_alloc(16)
+
+    byte_buf.sbuf_append_cstr(text_buf, ".text\n.global cxw_main\n.extern cxw_rt_println_text\n.extern cxw_rt_println_i64\n\ncxw_main:\n    push %rbp\n    mov %rsp, %rbp\n    sub $512, %rsp\n")
+    byte_buf.sbuf_append_cstr(ro_buf, "\n.section .rodata\n")
+
+    var pos: i64 = 0
     var str_id: i64 = 0
+    var lbl_id: i64 = 0
     var saw_main: bool = false
     var saw_give: bool = false
-    var i: i64 = 0
+    var last_closed_kind: i64 = -1
+    var last_closed_id: i64 = -1
+    var last_closed_indent: i64 = -1
 
-    -- Emit assembly header
-    tlen = rt_buf_append_cstr(text_buf, tlen, ".text\n")
-    tlen = rt_buf_append_cstr(text_buf, tlen, ".global cxw_main\n")
-    tlen = rt_buf_append_cstr(text_buf, tlen, ".extern cxw_rt_println_text\n\n")
-    tlen = rt_buf_append_cstr(text_buf, tlen, "cxw_main:\n")
-    tlen = rt_buf_append_cstr(text_buf, tlen, "    push %rbp\n")
-    tlen = rt_buf_append_cstr(text_buf, tlen, "    mov %rsp, %rbp\n")
+    loop while pos < src_len
+        bind eol: i64 = line_end(src, src_len, pos)
+        var indent: i64 = 0
+        var c: i64 = pos
+        loop while c < eol and rt_load_u8(src, c) == 32
+            indent += 1
+            c += 1
+        c = skip_h_space(src, eol, c)
+        bind next_pos: i64 = eol + 1
 
-    rlen = rt_buf_append_cstr(ro_buf, rlen, "\n.section .rodata\n")
-
-    loop while i < src_len
-        i = skip_ws_and_comments(src, src_len, i)
-        when i >= src_len
-            stop
-        bind ch: i64 = rt_load_u8(src, i)
-        when !is_alpha(ch)
-            i = skip_to_eol(src, src_len, i)
+        -- Skip blank lines and '--' comments.
+        when c >= eol or (rt_load_u8(src, c) == 45 and (c + 1) < eol and rt_load_u8(src, c + 1) == 45)
+            pos = next_pos
             skip
-        bind id_end: i64 = read_ident_end(src, src_len, i)
-        when eq_kw_unit(src, i, id_end)
-            i = skip_to_eol(src, src_len, id_end)
-        else when eq_kw_op(src, i, id_end)
-            bind name_s: i64 = skip_h_space(src, src_len, id_end)
-            bind name_e: i64 = read_ident_end(src, src_len, name_s)
-            when eq_kw_main(src, name_s, name_e)
+
+        -- Pop any open blocks whose indent is >= current line's indent.
+        last_closed_kind = -1
+        last_closed_id = -1
+        last_closed_indent = -1
+        loop while vec_i64.vec_len(blk_indents) > 0
+            bind top: i64 = vec_i64.vec_len(blk_indents) - 1
+            bind top_ind: i64 = vec_i64.vec_get(blk_indents, top)
+            when indent <= top_ind
+                bind k: i64 = vec_i64.vec_pop(blk_kinds)
+                bind id: i64 = vec_i64.vec_pop(blk_ids)
+                vec_i64.vec_pop(blk_indents)
+                -- Peek whether this line is `else` matching the exact same indent!
+                bind peeks: i64 = read_ident_end(src, eol, c)
+                when k == 0 and indent == top_ind and eq_kw_else(src, c, peeks)
+                    last_closed_kind = 0
+                    last_closed_id = id
+                    last_closed_indent = top_ind
+                    stop
+                else
+                    close_block_label(k, id, text_buf)
+            else
+                stop
+
+        bind ch: i64 = rt_load_u8(src, c)
+        when !is_alpha(ch)
+            pos = next_pos
+            skip
+        bind id_end: i64 = read_ident_end(src, eol, c)
+
+        when eq_kw_unit(src, c, id_end)
+            pos = next_pos
+        else when eq_kw_op(src, c, id_end)
+            bind ns: i64 = skip_h_space(src, eol, id_end)
+            bind ne: i64 = read_ident_end(src, eol, ns)
+            when eq_kw_main(src, ns, ne)
                 saw_main = true
-            i = skip_to_eol(src, src_len, name_e)
-        else when eq_kw_println_text(src, i, id_end)
-            var j: i64 = skip_h_space(src, src_len, id_end)
-            when j < src_len and rt_load_u8(src, j) == 40
-                j = skip_h_space(src, src_len, j + 1)
-                when j < src_len and rt_load_u8(src, j) == 34
+            pos = next_pos
+        else when eq_kw_else(src, c, id_end) and last_closed_kind == 0
+            byte_buf.sbuf_append_cstr(text_buf, "    jmp .Lcxwc_end_")
+            byte_buf.sbuf_append_i64(text_buf, last_closed_id)
+            byte_buf.sbuf_append_cstr(text_buf, "\n.Lcxwc_else_")
+            byte_buf.sbuf_append_i64(text_buf, last_closed_id)
+            byte_buf.sbuf_append_cstr(text_buf, ":\n")
+            vec_i64.vec_push(blk_kinds, 2)
+            vec_i64.vec_push(blk_ids, last_closed_id)
+            vec_i64.vec_push(blk_indents, last_closed_indent)
+            pos = next_pos
+        else when eq_kw_when(src, c, id_end)
+            bind my_id: i64 = lbl_id
+            lbl_id += 1
+            emit_expr(src, eol, id_end, text_buf, sym_starts, sym_lens, pos_buf)
+            byte_buf.sbuf_append_cstr(text_buf, "    test %rax, %rax\n    jz .Lcxwc_else_")
+            byte_buf.sbuf_append_i64(text_buf, my_id)
+            byte_buf.sbuf_append_cstr(text_buf, "\n")
+            vec_i64.vec_push(blk_kinds, 0)
+            vec_i64.vec_push(blk_ids, my_id)
+            vec_i64.vec_push(blk_indents, indent)
+            pos = next_pos
+        else when eq_kw_loop(src, c, id_end)
+            bind w_s: i64 = skip_h_space(src, eol, id_end)
+            bind w_e: i64 = read_ident_end(src, eol, w_s)
+            bind my_id: i64 = lbl_id
+            lbl_id += 1
+            byte_buf.sbuf_append_cstr(text_buf, ".Lcxwc_lhead_")
+            byte_buf.sbuf_append_i64(text_buf, my_id)
+            byte_buf.sbuf_append_cstr(text_buf, ":\n")
+            emit_expr(src, eol, w_e, text_buf, sym_starts, sym_lens, pos_buf)
+            byte_buf.sbuf_append_cstr(text_buf, "    test %rax, %rax\n    jz .Lcxwc_lend_")
+            byte_buf.sbuf_append_i64(text_buf, my_id)
+            byte_buf.sbuf_append_cstr(text_buf, "\n")
+            vec_i64.vec_push(blk_kinds, 3)
+            vec_i64.vec_push(blk_ids, my_id)
+            vec_i64.vec_push(blk_indents, indent)
+            pos = next_pos
+        else when eq_kw_bind(src, c, id_end) or eq_kw_var(src, c, id_end)
+            bind vs: i64 = skip_h_space(src, eol, id_end)
+            bind ve: i64 = read_ident_end(src, eol, vs)
+            var eqp: i64 = ve
+            loop while eqp < eol and rt_load_u8(src, eqp) != 61
+                eqp += 1
+            when eqp < eol
+                emit_expr(src, eol, eqp + 1, text_buf, sym_starts, sym_lens, pos_buf)
+                bind idx: i64 = sym_add(sym_starts, sym_lens, vs, ve - vs)
+                byte_buf.sbuf_append_cstr(text_buf, "    mov %rax, -")
+                byte_buf.sbuf_append_i64(text_buf, sym_offset(idx))
+                byte_buf.sbuf_append_cstr(text_buf, "(%rbp)\n")
+            pos = next_pos
+        else when eq_kw_println_text(src, c, id_end)
+            var j: i64 = skip_h_space(src, eol, id_end)
+            when j < eol and rt_load_u8(src, j) == 40
+                j = skip_h_space(src, eol, j + 1)
+                when j < eol and rt_load_u8(src, j) == 34
                     bind str_s: i64 = j + 1
                     var str_e: i64 = str_s
-                    loop while str_e < src_len and rt_load_u8(src, str_e) != 34
-                        when rt_load_u8(src, str_e) == 92 and (str_e + 1) < src_len
+                    loop while str_e < eol and rt_load_u8(src, str_e) != 34
+                        when rt_load_u8(src, str_e) == 92 and (str_e + 1) < eol
                             str_e += 2
                         else
                             str_e += 1
-                    rlen = rt_buf_append_cstr(ro_buf, rlen, ".Lcxwc_str_")
-                    rlen = rt_buf_append_i64(ro_buf, rlen, str_id)
-                    rlen = rt_buf_append_cstr(ro_buf, rlen, ":\n    .asciz \"")
-                    rlen = append_slice(ro_buf, rlen, src, str_s, str_e)
-                    rlen = rt_buf_append_cstr(ro_buf, rlen, "\"\n")
+                    byte_buf.sbuf_append_cstr(ro_buf, ".Lcxwc_str_")
+                    byte_buf.sbuf_append_i64(ro_buf, str_id)
+                    byte_buf.sbuf_append_cstr(ro_buf, ":\n    .asciz \"")
+                    byte_buf.sbuf_append_slice(ro_buf, src, str_s, str_e)
+                    byte_buf.sbuf_append_cstr(ro_buf, "\"\n")
 
-                    tlen = rt_buf_append_cstr(text_buf, tlen, "    lea .Lcxwc_str_")
-                    tlen = rt_buf_append_i64(text_buf, tlen, str_id)
-                    tlen = rt_buf_append_cstr(text_buf, tlen, "(%rip), %rdi\n")
-                    tlen = rt_buf_append_cstr(text_buf, tlen, "    call cxw_rt_println_text\n")
+                    byte_buf.sbuf_append_cstr(text_buf, "    lea .Lcxwc_str_")
+                    byte_buf.sbuf_append_i64(text_buf, str_id)
+                    byte_buf.sbuf_append_cstr(text_buf, "(%rip), %rdi\n    call cxw_rt_println_text\n")
                     str_id += 1
-            i = skip_to_eol(src, src_len, j)
-        else when eq_kw_give(src, i, id_end)
-            bind lhs: i64 = parse_i64(src, src_len, id_end, pos_buf)
-            var j: i64 = skip_h_space(src, src_len, load_pos(pos_buf))
-            tlen = rt_buf_append_cstr(text_buf, tlen, "    mov $")
-            tlen = rt_buf_append_i64(text_buf, tlen, lhs)
-            tlen = rt_buf_append_cstr(text_buf, tlen, ", %rax\n")
-
-            when j < src_len
-                bind op_ch: i64 = rt_load_u8(src, j)
-                when op_ch == 43 or op_ch == 45 or op_ch == 42
-                    bind rhs: i64 = parse_i64(src, src_len, j + 1, pos_buf)
-                    when op_ch == 43
-                        tlen = rt_buf_append_cstr(text_buf, tlen, "    add $")
-                        tlen = rt_buf_append_i64(text_buf, tlen, rhs)
-                        tlen = rt_buf_append_cstr(text_buf, tlen, ", %rax\n")
-                    else when op_ch == 45
-                        tlen = rt_buf_append_cstr(text_buf, tlen, "    sub $")
-                        tlen = rt_buf_append_i64(text_buf, tlen, rhs)
-                        tlen = rt_buf_append_cstr(text_buf, tlen, ", %rax\n")
-                    else
-                        tlen = rt_buf_append_cstr(text_buf, tlen, "    imul $")
-                        tlen = rt_buf_append_i64(text_buf, tlen, rhs)
-                        tlen = rt_buf_append_cstr(text_buf, tlen, ", %rax\n")
+            pos = next_pos
+        else when eq_kw_println_i64(src, c, id_end)
+            var j: i64 = skip_h_space(src, eol, id_end)
+            when j < eol and rt_load_u8(src, j) == 40
+                emit_expr(src, eol, j + 1, text_buf, sym_starts, sym_lens, pos_buf)
+                byte_buf.sbuf_append_cstr(text_buf, "    mov %rax, %rdi\n    call cxw_rt_println_i64\n")
+            pos = next_pos
+        else when eq_kw_give(src, c, id_end)
+            emit_expr(src, eol, id_end, text_buf, sym_starts, sym_lens, pos_buf)
             saw_give = true
-            tlen = rt_buf_append_cstr(text_buf, tlen, "    pop %rbp\n")
-            tlen = rt_buf_append_cstr(text_buf, tlen, "    ret\n")
-            i = skip_to_eol(src, src_len, j)
+            byte_buf.sbuf_append_cstr(text_buf, "    mov %rbp, %rsp\n    pop %rbp\n    ret\n")
+            pos = next_pos
         else
-            i = skip_to_eol(src, src_len, id_end)
+            -- Check local variable assignment: x = expr | x += expr | x -= expr
+            bind idx: i64 = sym_find(src, sym_starts, sym_lens, c, id_end - c)
+            when idx >= 0
+                var a: i64 = skip_h_space(src, eol, id_end)
+                when a < eol
+                    bind op0: i64 = rt_load_u8(src, a)
+                    var op1: i64 = 0
+                    when (a + 1) < eol
+                        op1 = rt_load_u8(src, a + 1)
+                    when op0 == 61
+                        emit_expr(src, eol, a + 1, text_buf, sym_starts, sym_lens, pos_buf)
+                        byte_buf.sbuf_append_cstr(text_buf, "    mov %rax, -")
+                        byte_buf.sbuf_append_i64(text_buf, sym_offset(idx))
+                        byte_buf.sbuf_append_cstr(text_buf, "(%rbp)\n")
+                    else when (op0 == 43 or op0 == 45) and op1 == 61
+                        emit_expr(src, eol, a + 2, text_buf, sym_starts, sym_lens, pos_buf)
+                        when op0 == 43
+                            byte_buf.sbuf_append_cstr(text_buf, "    add %rax, -")
+                        else
+                            byte_buf.sbuf_append_cstr(text_buf, "    sub %rax, -")
+                        byte_buf.sbuf_append_i64(text_buf, sym_offset(idx))
+                        byte_buf.sbuf_append_cstr(text_buf, "(%rbp)\n")
+            pos = next_pos
+
+    -- Close any remaining open blocks at EOF.
+    loop while vec_i64.vec_len(blk_indents) > 0
+        bind k: i64 = vec_i64.vec_pop(blk_kinds)
+        bind id: i64 = vec_i64.vec_pop(blk_ids)
+        vec_i64.vec_pop(blk_indents)
+        close_block_label(k, id, text_buf)
 
     when !saw_main or !saw_give
         println_text("error: input must contain 'op main() -> i32' and a 'give <expr>' statement")
-        rt_heap_free(src)
-        rt_heap_free(text_buf)
-        rt_heap_free(ro_buf)
-        rt_heap_free(pos_buf)
         give 3
 
-    rlen = rt_buf_append_cstr(ro_buf, rlen, "\n.section .note.GNU-stack,\"\",@progbits\n")
+    byte_buf.sbuf_append_cstr(ro_buf, "\n.section .note.GNU-stack,\"\",@progbits\n")
 
     bind out_fd: i64 = rt_open_write(out_path)
     when out_fd < 0
         println_text("error: cannot open output .s file for writing")
-        rt_heap_free(src)
-        rt_heap_free(text_buf)
-        rt_heap_free(ro_buf)
-        rt_heap_free(pos_buf)
         give 1
 
-    rt_write_fd(out_fd, text_buf, tlen)
-    rt_write_fd(out_fd, ro_buf, rlen)
+    rt_write_fd(out_fd, byte_buf.sbuf_ptr(text_buf), byte_buf.sbuf_len(text_buf))
+    rt_write_fd(out_fd, byte_buf.sbuf_ptr(ro_buf), byte_buf.sbuf_len(ro_buf))
     rt_close(out_fd)
 
-    rt_heap_free(src)
-    rt_heap_free(text_buf)
-    rt_heap_free(ro_buf)
     rt_heap_free(pos_buf)
-    println_text("cxwc: emitted x86-64 assembly successfully")
+    vec_i64.vec_free(blk_indents)
+    vec_i64.vec_free(blk_ids)
+    vec_i64.vec_free(blk_kinds)
+    vec_i64.vec_free(sym_lens)
+    vec_i64.vec_free(sym_starts)
+    byte_buf.sbuf_free(ro_buf)
+    byte_buf.sbuf_free(text_buf)
+    byte_buf.sbuf_free(src_buf)
+    println_text("cxwc v2: emitted x86-64 assembly successfully")
     give 0

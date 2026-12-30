@@ -13,16 +13,16 @@ CXW is an independent, strongly typed, indentation-aware, general-purpose and AI
 | Component | Crate / Path | Status |
 | --- | --- | --- |
 | Formal Specs (Lang, Grammar, Memory, IR, Compiler, Runtime, Interop, Security, GPU, Bootstrap) | `docs/*.md` | VERIFIED |
-| Compiler Pipeline (Phases 1–4) | `compiler/*` | VERIFIED (Linux x86-64) / ASM-TESTED (Win64) |
-| Freestanding Modular Linux Runtime (incl. `argv`, file I/O, byte/buffer ops, `mmap` heap) | `runtime/*` | VERIFIED (zero libc / zero Rust runtime) |
-| Native CXW Standard Library (11 modules) | `std/*` | VERIFIED (pure `.cxw`; OS socket/thread syscalls deferred) |
+| Compiler Pipeline (Phases 1–4 + SSE2 `f64`/`f32` + loop-aware linear-scan regalloc) | `compiler/*` | VERIFIED (Linux x86-64) / ASM-TESTED (Win64) |
+| Freestanding Modular Linux Runtime (`argv`, file I/O, `i64`/`u8`/`memcpy`, `println_f64`, `mmap` heap) | `runtime/*` | VERIFIED (zero libc / zero Rust runtime) |
+| Native CXW Standard Library (14 modules, incl. growable `vec_i64`, `byte_buf`, `map_i64`) | `std/*` | VERIFIED (pure `.cxw`; OS socket/thread syscalls deferred) |
 | Project Manager, `cxw.toml` (`[dependency_status]`), SHA-256 & Formatter | `tools/package_manager`, `tools/formatter` | VERIFIED |
 | Conversion-First & Automatic Language Bridge (`E0910`–`E0924`, 7 strategies, 11 adapters, partial conversion, zero Python) | `interop/c_abi`, `interop/bridge`, `tools/bindgen`, `tools/converter` | VERIFIED |
 | GPU Abstraction, `vram_pool` (6144 MB), AI Autodiff/RAG & ECS | `runtime/gpu` | VERIFIED (CPU execution) / `BLOCKED` (physical GPU hardware absent in VM) |
 | CLI (17 commands active, incl. `bridge` & `report`) | `tools/cli` | VERIFIED |
-| Phase 8 (Bootstrap Self-Hosting) | `bootstrap/cxwc.cxw`, `bootstrap/*.cxw`, `docs/bootstrap.md` | IN PROGRESS (core-subset `Stage-0 → cxwc_stage1 → ELF64` verified; full `Stage-2 == Stage-3` NOT yet achieved) |
+| Phase 8 (Bootstrap Self-Hosting) | `bootstrap/cxwc.cxw`, `bootstrap/*.cxw`, `docs/bootstrap.md` | IN PROGRESS (`cxwc_stage1` v2 30 KB static ELF64 dogfoods `byte_buf`/`vec_i64` & compiles loops/branches/locals; full `Stage-2 == Stage-3` NOT yet achieved) |
 
-**Workspace Tests**: `58 passed, 0 failed, 0 warnings` (zero Python, zero external Rust crates).
+**Workspace Tests**: `62 passed, 0 failed, 0 warnings` (zero Python, zero external Rust crates).
 
 ## Build & Test
 
