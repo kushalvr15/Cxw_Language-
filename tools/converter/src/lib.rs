@@ -519,6 +519,33 @@ fn translate_block(src: &str, indent: usize, out: &mut String) {
             translate_block(&inner, indent + 1, out);
             continue;
         }
+        if rem.starts_with("for") && next_is_delim(&rem, 3) {
+            i += 3;
+            let (header, after_hdr) = read_paren_expr(&chars, i);
+            i = after_hdr;
+            let (inner, after_blk) = read_stmt_or_block(&chars, i);
+            i = after_blk;
+            let parts: Vec<&str> = header.splitn(3, ';').collect();
+            if parts.len() == 3 {
+                let init = parts[0].trim();
+                let cond = parts[1].trim();
+                let step = parts[2].trim();
+                if !init.is_empty() {
+                    if let Some(decl) = try_translate_var_decl(init) {
+                        writeln!(out, "{}{}", pad, decl).unwrap();
+                    } else {
+                        writeln!(out, "{}{}", pad, translate_step_stmt(init)).unwrap();
+                    }
+                }
+                let cond_cxw = if cond.is_empty() { "true".to_string() } else { translate_expr(cond) };
+                writeln!(out, "{}loop while {}", pad, cond_cxw).unwrap();
+                translate_block(&inner, indent + 1, out);
+                if !step.is_empty() {
+                    writeln!(out, "{}    {}", pad, translate_step_stmt(step)).unwrap();
+                }
+                continue;
+            }
+        }
 
         let start = i;
         while i < chars.len() && chars[i] != ';' {
@@ -546,9 +573,26 @@ fn translate_block(src: &str, indent: usize, out: &mut String) {
         } else if let Some(decl) = try_translate_var_decl(t) {
             writeln!(out, "{}{}", pad, decl).unwrap();
         } else {
-            writeln!(out, "{}{}", pad, translate_expr(t)).unwrap();
+            writeln!(out, "{}{}", pad, translate_step_stmt(t)).unwrap();
         }
     }
+}
+
+fn translate_step_stmt(stmt: &str) -> String {
+    let t = stmt.trim();
+    if let Some(name) = t.strip_suffix("++") {
+        return format!("{} += 1", name.trim());
+    }
+    if let Some(name) = t.strip_suffix("--") {
+        return format!("{} -= 1", name.trim());
+    }
+    if let Some(name) = t.strip_prefix("++") {
+        return format!("{} += 1", name.trim());
+    }
+    if let Some(name) = t.strip_prefix("--") {
+        return format!("{} -= 1", name.trim());
+    }
+    translate_expr(t)
 }
 
 fn try_translate_var_decl(stmt: &str) -> Option<String> {

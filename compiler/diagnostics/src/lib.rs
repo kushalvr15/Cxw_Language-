@@ -394,6 +394,57 @@ impl DiagnosticBag {
     }
 }
 
+/// Computes Levenshtein edit distance between two ASCII/UTF-8 strings (zero external deps).
+pub fn levenshtein_distance(a: &str, b: &str) -> usize {
+    let av: Vec<char> = a.chars().collect();
+    let bv: Vec<char> = b.chars().collect();
+    if av.is_empty() {
+        return bv.len();
+    }
+    if bv.is_empty() {
+        return av.len();
+    }
+    let mut prev: Vec<usize> = (0..=bv.len()).collect();
+    let mut curr = vec![0usize; bv.len() + 1];
+    for (i, &ac) in av.iter().enumerate() {
+        curr[0] = i + 1;
+        for (j, &bc) in bv.iter().enumerate() {
+            let cost = if ac == bc { 0 } else { 1 };
+            curr[j + 1] = (prev[j + 1] + 1)
+                .min(curr[j] + 1)
+                .min(prev[j] + cost);
+        }
+        std::mem::swap(&mut prev, &mut curr);
+    }
+    prev[bv.len()]
+}
+
+/// Finds the closest candidate matching `query` within a conservative typo threshold.
+pub fn suggest_similar<'a>(query: &str, candidates: impl IntoIterator<Item = &'a str>) -> Option<&'a str> {
+    if query.is_empty() {
+        return None;
+    }
+    let max_dist = match query.len() {
+        1..=3 => 1,
+        4..=7 => 2,
+        _ => (query.len() / 3).min(4),
+    };
+    let q_low = query.to_ascii_lowercase();
+    let mut best: Option<(usize, &'a str)> = None;
+    for cand in candidates {
+        if cand == query {
+            continue;
+        }
+        let d = levenshtein_distance(&q_low, &cand.to_ascii_lowercase());
+        if d > 0 && d <= max_dist {
+            if best.is_none_or(|(bd, _)| d < bd) {
+                best = Some((d, cand));
+            }
+        }
+    }
+    best.map(|(_, s)| s)
+}
+
 fn json_escape(input: &str) -> String {
     let mut out = String::with_capacity(input.len());
     for ch in input.chars() {

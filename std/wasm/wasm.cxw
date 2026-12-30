@@ -1,0 +1,67 @@
+-- CXW WebAssembly Standard Library (std.wasm.wasm)
+-- Zero-dependency helpers for CXW modules compiled to WebAssembly (.wasm) for browsers,
+-- Vercel Edge, Cloudflare Workers, Deno, Bun, and Node.js:
+--   * Linear memory bump allocator & page-size calculations (64 KiB pages)
+--   * RGBA framebuffer blitter helpers (compatible with HTML5 Canvas ImageData)
+--   * Host-JS shared command ring & low-CPU binary delta encoding helpers
+--   * Fixed-point coordinate packing (reduces server-to-browser bandwidth)
+unit std.wasm.wasm
+
+pub op page_bytes() -> i64
+    give 65536
+
+pub op bytes_to_pages(byte_len: i64) -> i64
+    when byte_len <= 0
+        give 1
+    give (byte_len + 65535) / 65536
+
+-- Bump allocator header: [0]=base_ptr, [1]=offset, [2]=capacity
+pub op bump_init(hdr: i64, base_ptr: i64, capacity: i64) -> ()
+    rt_store_i64(hdr, 0, base_ptr)
+    rt_store_i64(hdr, 1, 0)
+    rt_store_i64(hdr, 2, capacity)
+
+pub op bump_alloc(hdr: i64, size: i64, align: i64) -> i64
+    bind a: i64 = align
+    var off: i64 = rt_load_i64(hdr, 1)
+    when a > 1
+        bind rem: i64 = off % a
+        when rem != 0
+            off = off + (a - rem)
+    bind cap_n: i64 = rt_load_i64(hdr, 2)
+    when off + size > cap_n
+        give 0
+    rt_store_i64(hdr, 1, off + size)
+    give rt_load_i64(hdr, 0) + off
+
+pub op bump_reset(hdr: i64) -> ()
+    rt_store_i64(hdr, 1, 0)
+
+-- Packs 8-bit RGBA channels into a single little-endian pixel word compatible with Canvas ImageData
+pub op pack_rgba_u32(r: i64, g: i64, b: i64, a: i64) -> i64
+    bind cr: i64 = r & 255
+    bind cg: i64 = g & 255
+    bind cb: i64 = b & 255
+    bind ca: i64 = a & 255
+    give cr | (cg << 8) | (cb << 16) | (ca << 24)
+
+-- Writes a single RGBA pixel into a linear framebuffer (w * h * 4 bytes)
+pub op fb_set_pixel(buf: i64, w: i64, h: i64, x: i64, y: i64, r: i64, g: i64, b: i64, a: i64) -> ()
+    when x < 0 or y < 0 or x >= w or y >= h
+        give
+    bind off: i64 = (y * w + x) * 4
+    rt_store_u8(buf, off + 0, r & 255)
+    rt_store_u8(buf, off + 1, g & 255)
+    rt_store_u8(buf, off + 2, b & 255)
+    rt_store_u8(buf, off + 3, a & 255)
+
+-- Quantizes world coordinate (f64) to 1/100m integer for tiny WebSocket/WebGPU delta packets
+pub op quantize_cm(val: f64) -> i64
+    give (val * 100.0) as i64
+
+pub op dequantize_cm(q: i64) -> f64
+    give (q as f64) * 0.01
+
+-- Checks whether an HTML/browser event tag indicates user pointer input
+pub op is_pointer_event(tag: i64) -> bool
+    give tag == 1 or tag == 2 or tag == 3

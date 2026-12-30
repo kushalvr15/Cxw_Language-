@@ -59,6 +59,8 @@ fn load_game3d_files() -> Vec<(String, String)> {
         "std/game3d/raytracer.cxw",
         "std/game3d/shader_gen.cxw",
         "std/game3d/real_physics.cxw",
+        "std/game3d/asset_loader.cxw",
+        "std/wasm/wasm.cxw",
     ];
     rels.iter()
         .map(|r| {
@@ -167,6 +169,8 @@ use std.game3d.postfx
 use std.game3d.raytracer
 use std.game3d.shader_gen
 use std.game3d.real_physics
+use std.game3d.asset_loader
+use std.wasm.wasm
 
 op main() -> i32
     var fails: i32 = 0
@@ -480,11 +484,35 @@ op main() -> i32
         println_text("FAIL real_physics_ik")
         fails += 1
 
+    -- 18. Pure-CXW Wavefront .OBJ import round-trip & std.wasm linear-memory / RGBA helpers
+    bind src_m: i64 = mesh.mesh_new(32, 64)
+    mesh.mesh_add_box(src_m, 0.0, 1.0, 0.0, 2.0, 2.0, 2.0)
+    bind obj_buf: i64 = mesh.mesh_export_obj(src_m, "Hero")
+    bind obj_data: i64 = byte_buf.sbuf_ptr(obj_buf)
+    bind obj_len: i64 = byte_buf.sbuf_len(obj_buf)
+    bind imp_m: i64 = asset_loader.obj_parse_mesh(obj_data, obj_len, 64, 128)
+    bind imp_tris: i64 = mesh.mesh_tri_count(imp_m)
+    mesh.mesh_free(imp_m)
+    byte_buf.sbuf_free(obj_buf)
+    mesh.mesh_free(src_m)
+    bind ts: i64 = asset_loader.pbr_texset_new(10, 20, 30, 0, 0)
+    bind ts_cnt: i64 = asset_loader.pbr_texset_bound_count(ts)
+    asset_loader.pbr_texset_free(ts)
+    bind hdr: i64 = rt_heap_alloc(24)
+    wasm.bump_init(hdr, 4096, 1024)
+    bind p1: i64 = wasm.bump_alloc(hdr, 12, 8)
+    bind p2: i64 = wasm.bump_alloc(hdr, 16, 8)
+    rt_heap_free(hdr)
+    bind px_u: i64 = wasm.pack_rgba_u32(255, 0, 128, 255)
+    when imp_tris != 12 or ts_cnt != 3 or p1 != 4096 or p2 != 4112 or wasm.bytes_to_pages(70000) != 2 or px_u == 0
+        println_text("FAIL asset_loader_wasm")
+        fails += 1
+
     when fails == 0
-        println_text("ALL_17_GAME3D_CHECKS_PASS")
+        println_text("ALL_18_GAME3D_CHECKS_PASS")
     give fails
 "#;
     let (ec, stdout) = compile_and_run_game3d("game3d_verify", "tests/game3d_verify.cxw", driver);
     assert_eq!(ec, 0, "game3d_verify failed with exit {}:\n{}", ec, stdout);
-    assert!(stdout.contains("ALL_17_GAME3D_CHECKS_PASS"), "stdout:\n{}", stdout);
+    assert!(stdout.contains("ALL_18_GAME3D_CHECKS_PASS"), "stdout:\n{}", stdout);
 }

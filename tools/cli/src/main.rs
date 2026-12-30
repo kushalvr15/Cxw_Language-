@@ -1,7 +1,7 @@
 //! CXW Compiler & Toolchain CLI (Phase 5 — Standard Library & Developer Ecosystem).
 
 use cxw_ast::{TopItemKind, TypeExprKind};
-use cxw_backend::{emit_assembly, TargetTriple};
+use cxw_backend::{emit_assembly, emit_wasm_bytes, TargetTriple};
 use cxw_bindgen::generate_binding;
 use cxw_bridge::BridgeMechanism;
 use cxw_c_abi::{inspect_library, InteropLevel};
@@ -559,11 +559,18 @@ fn cmd_compile(args: &[String], execute: bool) -> ExitCode {
         .file_stem()
         .and_then(|s| s.to_str())
         .unwrap_or("cxw_out");
-    let default_ext = match emit {
+    let effective_emit = if target == TargetTriple::Wasm32 && emit == EmitKind::Exe {
+        EmitKind::Wasm
+    } else {
+        emit
+    };
+    let default_ext = match effective_emit {
         EmitKind::Asm => "s",
         EmitKind::Obj => "o",
         EmitKind::StaticLib => "a",
         EmitKind::Dylib => "so",
+        EmitKind::Wasm => "wasm",
+        EmitKind::Wat => "wat",
         EmitKind::Exe => "",
     };
     let output_path = out_path.unwrap_or_else(|| {
@@ -580,11 +587,40 @@ fn cmd_compile(args: &[String], execute: bool) -> ExitCode {
         dir.join(fname)
     });
 
+    if effective_emit == EmitKind::Wasm || effective_emit == EmitKind::Wat {
+        if let Some(parent) = output_path.parent() {
+            if !parent.as_os_str().is_empty() {
+                let _ = fs::create_dir_all(parent);
+            }
+        }
+        let res = if effective_emit == EmitKind::Wasm {
+            let bytes = emit_wasm_bytes(&ir);
+            fs::write(&output_path, &bytes)
+        } else {
+            fs::write(&output_path, &cg.assembly)
+        };
+        if let Err(e) = res {
+            eprintln!("error: failed to write '{}': {}", output_path.display(), e);
+            return ExitCode::from(1);
+        }
+        let profile_label = match profile {
+            BuildProfile::Debug => "debug",
+            BuildProfile::Release => "release",
+        };
+        println!(
+            "built ({}, {}): {}",
+            target.as_str(),
+            profile_label,
+            output_path.display()
+        );
+        return ExitCode::SUCCESS;
+    }
+
     let work_dir = env::temp_dir().join(format!("cxw_build_{}", std::process::id()));
     let runtime_dir = find_runtime_dir(runtime_dir_opt);
     let link_res = link_artifact(&LinkConfig {
         target,
-        emit,
+        emit: effective_emit,
         profile,
         output_path: output_path.clone(),
         work_dir,

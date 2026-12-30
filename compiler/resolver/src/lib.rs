@@ -1066,13 +1066,20 @@ impl Resolver {
                 } else if matches!(name.as_str(), "gpu" | "sync" | "channel") {
                     // Contextual intrinsic module root.
                 } else {
+                    let exports = self.modules[mid.0 as usize].exports.keys().map(String::as_str);
+                    let builtins = self.builtins.keys().map(String::as_str);
+                    let imports = self.modules[mid.0 as usize].imported_modules.keys().map(String::as_str);
+                    let hint = match cxw_diagnostics::suggest_similar(name, exports.chain(builtins).chain(imports)) {
+                        Some(s) => format!("did you mean '{}'? (or declare/import '{}')", s, name),
+                        None => "declare this binding/operation or import the module defining it".into(),
+                    };
                     self.diagnostics.push(
                         Diagnostic::error(
                             "E0301",
                             expr.span,
                             format!("undefined symbol '{}'", name),
                         )
-                        .with_suggestion("declare this binding/operation or import the module defining it"),
+                        .with_suggestion(hint),
                     );
                 }
             }
@@ -1083,6 +1090,13 @@ impl Resolver {
                         if let Some(sym) = self.lookup_in_module(mid, target_mid, &field.name, expr.span) {
                             self.record_ref(expr.span, sym);
                         } else {
+                            let hint = match cxw_diagnostics::suggest_similar(
+                                &field.name,
+                                self.modules[target_mid.0 as usize].exports.keys().map(String::as_str),
+                            ) {
+                                Some(s) => format!("did you mean '{}.{}'?", head, s),
+                                None => "check the exported symbol name".into(),
+                            };
                             self.diagnostics.push(
                                 Diagnostic::error(
                                     "E0301",
@@ -1092,7 +1106,7 @@ impl Resolver {
                                         field.name, self.modules[target_mid.0 as usize].name
                                     ),
                                 )
-                                .with_suggestion("check the exported symbol name"),
+                                .with_suggestion(hint),
                             );
                         }
                         return;

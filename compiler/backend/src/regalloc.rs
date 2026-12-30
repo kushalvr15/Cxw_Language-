@@ -9,10 +9,16 @@ use std::collections::{BTreeMap, BTreeSet};
 /// Callee-saved general-purpose registers available for allocation on SysV64 and Win64.
 pub const CALLEE_SAVED_GPRS: &[&str] = &["%rbx", "%r12", "%r13", "%r14", "%r15"];
 
+/// Scratch-safe XMM registers for SysV64 leaf functions (never clobbered by emitter or prologue).
+pub const LEAF_XMM_REGS: &[&str] = &[
+    "%xmm8", "%xmm9", "%xmm10", "%xmm11", "%xmm12", "%xmm13", "%xmm14", "%xmm15",
+];
+
 /// Storage location assigned to an IR value.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ValueLoc {
     Reg(&'static str),
+    Xmm(&'static str),
     Stack(i64),
 }
 
@@ -32,11 +38,17 @@ struct Interval {
     end: usize,
 }
 
-/// Computes a safe, loop-aware linear-scan allocation for `func`.
+/// Computes a safe, loop-aware linear-scan allocation for `func` (GPR only).
 pub fn allocate_registers(func: &IrFunction) -> RegAlloc {
+    allocate_registers_with_xmm(func, false)
+}
+
+/// Computes a safe, loop-aware linear-scan allocation with optional SysV64 leaf XMM allocation.
+pub fn allocate_registers_with_xmm(func: &IrFunction, allow_leaf_xmm: bool) -> RegAlloc {
     // 1. Track types and values whose stack address is taken (must remain in memory).
     let mut val_types: BTreeMap<ValueId, IrType> = BTreeMap::new();
     let mut pinned_stack: BTreeSet<ValueId> = BTreeSet::new();
+    let mut has_call = false;
 
     for (vid, _, ty) in &func.params {
         val_types.insert(*vid, ty.clone());
@@ -55,10 +67,17 @@ pub fn allocate_registers(func: &IrFunction) -> RegAlloc {
                 IrOp::BorrowShared { src } | IrOp::BorrowMut { src } => {
                     pinned_stack.insert(*src);
                 }
+                IrOp::Call { .. }
+                | IrOp::ExternCall { .. }
+                | IrOp::LeaseAcquire { .. }
+                | IrOp::LeaseRelease { .. } => {
+                    has_call = true;
+                }
                 _ => {}
             }
         }
     }
+    let use_leaf_xmm = allow_leaf_xmm && !has_call;
 
     // 2. Linearize instruction indices and record block start/end positions.
     let mut bb_start: BTreeMap<BlockId, usize> = BTreeMap::new();
@@ -109,6 +128,7 @@ pub fn allocate_registers(func: &IrFunction) -> RegAlloc {
     }
 
     let mut intervals: Vec<Interval> = Vec::new();
+    let mut fp_intervals: Vec<Interval> = Vec::new();
     let mut must_spill: Vec<ValueId> = Vec::new();
 
     for (vid, &start) in &def_pos {
@@ -120,14 +140,21 @@ pub fn allocate_registers(func: &IrFunction) -> RegAlloc {
         }
         let is_float = val_types.get(vid).is_some_and(IrType::is_float);
         let multi_def = def_count.get(vid).copied().unwrap_or(0) > 1;
-        if pinned_stack.contains(vid) || is_float || multi_def {
+        if pinned_stack.contains(vid) || multi_def {
             must_spill.push(*vid);
+        } else if is_float {
+            if use_leaf_xmm {
+                fp_intervals.push(Interval { val: *vid, start, end });
+            } else {
+                must_spill.push(*vid);
+            }
         } else {
             intervals.push(Interval { val: *vid, start, end });
         }
     }
 
     intervals.sort_by_key(|iv| (iv.start, iv.val.0));
+    fp_intervals.sort_by_key(|iv| (iv.start, iv.val.0));
 
     // 4. Linear-scan assignment across CALLEE_SAVED_GPRS.
     let mut value_loc: BTreeMap<ValueId, ValueLoc> = BTreeMap::new();
@@ -146,8 +173,6 @@ pub fn allocate_registers(func: &IrFunction) -> RegAlloc {
     }
 
     for iv in intervals {
-        // Expire finished intervals strictly before iv.start so values used and overwritten
-        // at the same instruction don't collide prematurely.
         let mut i = 0;
         while i < active.len() {
             if active[i].0 < iv.start {
@@ -164,7 +189,6 @@ pub fn allocate_registers(func: &IrFunction) -> RegAlloc {
             active.push((iv.end, reg, iv.val));
             active.sort_by_key(|x| x.0);
         } else {
-            // Spill the longest-lived active interval if it extends further than iv.
             if let Some(last) = active.last().cloned() {
                 if last.0 > iv.end {
                     active.pop();
@@ -172,6 +196,38 @@ pub fn allocate_registers(func: &IrFunction) -> RegAlloc {
                     value_loc.insert(iv.val, ValueLoc::Reg(last.1));
                     active.push((iv.end, last.1, iv.val));
                     active.sort_by_key(|x| x.0);
+                    continue;
+                }
+            }
+            value_loc.insert(iv.val, ValueLoc::Stack(alloc_slot()));
+        }
+    }
+
+    // 4b. Linear-scan XMM register assignment for SysV64 leaf functions (%xmm8-%xmm15).
+    let mut fp_active: Vec<(usize, &'static str, ValueId)> = Vec::new();
+    let mut free_xmms: Vec<&'static str> = LEAF_XMM_REGS.iter().copied().rev().collect();
+    for iv in fp_intervals {
+        let mut i = 0;
+        while i < fp_active.len() {
+            if fp_active[i].0 < iv.start {
+                let (_, reg, _) = fp_active.remove(i);
+                free_xmms.push(reg);
+            } else {
+                i += 1;
+            }
+        }
+        if let Some(xreg) = free_xmms.pop() {
+            value_loc.insert(iv.val, ValueLoc::Xmm(xreg));
+            fp_active.push((iv.end, xreg, iv.val));
+            fp_active.sort_by_key(|x| x.0);
+        } else {
+            if let Some(last) = fp_active.last().cloned() {
+                if last.0 > iv.end {
+                    fp_active.pop();
+                    value_loc.insert(last.2, ValueLoc::Stack(alloc_slot()));
+                    value_loc.insert(iv.val, ValueLoc::Xmm(last.1));
+                    fp_active.push((iv.end, last.1, iv.val));
+                    fp_active.sort_by_key(|x| x.0);
                     continue;
                 }
             }
@@ -195,8 +251,6 @@ pub fn allocate_registers(func: &IrFunction) -> RegAlloc {
         .filter(|r| used_set.contains(r))
         .collect();
 
-    // Reserve -(8 * used_callee_saved.len())(%rbp) for saved callee-saved registers
-    // so stack slots never overwrite pushed registers.
     let callee_bytes = (used_callee_saved.len() as i64) * 8;
     if callee_bytes > 0 {
         for loc in value_loc.values_mut() {

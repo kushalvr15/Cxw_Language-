@@ -15,6 +15,8 @@ pub enum EmitKind {
     StaticLib,
     Dylib,
     Exe,
+    Wasm,
+    Wat,
 }
 
 impl EmitKind {
@@ -25,6 +27,8 @@ impl EmitKind {
             "staticlib" | "a" | "lib" => EmitKind::StaticLib,
             "dylib" | "so" | "dll" => EmitKind::Dylib,
             "exe" | "bin" => EmitKind::Exe,
+            "wasm" => EmitKind::Wasm,
+            "wat" => EmitKind::Wat,
             _ => return None,
         })
     }
@@ -198,7 +202,7 @@ pub fn link_artifact(cfg: &LinkConfig) -> LinkResult {
                 diags.push(d);
             }
         }
-        EmitKind::Asm | EmitKind::Obj => unreachable!(),
+        EmitKind::Asm | EmitKind::Obj | EmitKind::Wasm | EmitKind::Wat => unreachable!(),
     }
 
     LinkResult {

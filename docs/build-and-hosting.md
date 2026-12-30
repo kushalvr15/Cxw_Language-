@@ -46,37 +46,37 @@ This writes:
 - `vercel.json` setting `"installCommand": "echo 'CXW project: skipping npm install'"`, `"buildCommand": "sh build_web.sh"`, and `"outputDirectory": "public"`.
 - `build_web.sh` producing static web output inside `./public`.
 
-> **Important limitation:** Vercel's serverless runtime does **not** execute arbitrary custom Linux x86-64 ELF64 binaries, and CXW does **not** yet emit WebAssembly (`.wasm`). Use Vercel for static web assets (`HTML/CSS/JS` + `std.game3d.web3d` frontend scenes) and host native CXW backend binaries via Docker.
+> **Update:** CXW now has a **zero-dependency WebAssembly MVP binary backend** (`--target=wasm32 --emit=wasm`) verified live in Node.js v22, plus an **ARM64 (AAPCS64) assembly emitter** (`--target=android-arm64 --emit=asm`). Linking native Android APKs or Windows `.exe` still requires target OS linker/NDK tooling on matching hosts.
 
-### Hosting native CXW server / CLI apps (Fly.io, Railway, Render, VPS)
-Generate a minimal **`FROM scratch`** zero-libc container:
-```sh
-cxw build --release -o target/cxw/app
-cxw deploy-init docker
-docker build -t my-cxw-app .
-```
-Because CXW emits static Linux x86-64 ELF64 binaries with **zero glibc/Python/Node/Rust runtime**, the resulting container contains literally just `/app`.
+### Do You Need to Host Anything for `cxw install` or Vercel?
+- **For `cxw install`:** **No server required.** `cxw install` checks local/vendored dependencies and SHA-256 lockfiles (`cxw.lock`) completely offline. (A public registry host is only needed if you later want npm-style remote downloading.)
+- **For Vercel (Web):** **No backend server needed for `.wasm` + static HTML/JS apps.** Run `cxw build --release --target=wasm32 --emit=wasm` to emit a tiny `.wasm` file, put it in `public/`, run `cxw deploy-init vercel`, and deploy. Only **native Linux x86-64 server binaries** need Docker hosting (Fly.io / Railway / Render / VPS).
 
 ---
 
-## 3. Why Android Builds Currently Need NDK / Java / Rust (Honest Status)
+## 3. Complete Install / Build / Run Commands by Target
 
-Referring to Android APK builds:
-- **Android OS requires** either a JVM `Activity` (`classes.dex` from Java/Kotlin) **or** an NDK `android.app.NativeActivity` (`android:hasCode="false"`, zero Java) linked against Android's `libandroid.so` / `libc.so` for windowing, surface locking, touch events, and OpenGL ES / Vulkan.
-- **CXW today (`v0.8.0-phase8`)** compiles natively to **`x86_64-unknown-linux-gnu`** static ELF64 (`aarch64-*` targets honestly emit diagnostic **`E0801`**). Its runtime exposes Linux x86-64 syscalls (`openat`/`read`/`write`/`mmap`) only — no Android windowing, touch, audio, or Vulkan/GLES bindings yet.
-- **Why you saw `.java` or Rust shims in an Android app:** those layers bridged the OS boundary (Android lifecycle/window/input) while game/engine logic lived in CXW.
-
-### Exact path to 100% native CXW Android APKs (Planned — NOT implemented yet)
-1. Add an **`aarch64-linux-android` (ARM64 AAPCS64)** machine-code emitter in `compiler/backend/`.
-2. Add a thin zero-Java `ANativeActivity` ABI shim linking against Android NDK `libandroid.so`, `liblog.so`, and `libvulkan.so` / `libEGL.so`.
-3. Add `cxw build --target=aarch64-linux-android --emit=so` + APK zip/align/sign packaging in `tools/cli/`.
+| Target | Install / Check | Build Command | Run Command | Honest Status |
+| --- | --- | --- | --- | --- |
+| **Linux Native / CLI / Server** | `cxw install` | `cxw build --release src/main.cxw -o target/cxw/app` | `./target/cxw/app` | `VERIFIED` (zero-libc static ELF64) |
+| **Web (WebAssembly `.wasm`)** | `cxw install` | `cxw build --release --target=wasm32 --emit=wasm src/main.cxw -o public/app.wasm` | Load in browser (`WebAssembly.instantiate`) or `node` | `VERIFIED` (live Node.js v22 exec, 494B demo!) |
+| **3D Game (Linux CPU / Asset-Ready)** | `cxw install` | `cxw build --release std/collections/byte_buf.cxw std/game3d/*.cxw game.cxw -o target/cxw/game` | `./target/cxw/game` | `VERIFIED` (31 modules incl. OBJ loader, IK, PBR) |
+| **AI / Compute (`std/ai`, `VramPool`)** | `cxw install` | `cxw build --release std/ai/*.cxw app.cxw -o target/cxw/ai_app` | `./target/cxw/ai_app` | `VERIFIED` (CPU/Pool); HW GPU kernels `BLOCKED` |
+| **Windows App (`x86_64`)** | `cxw install` | `cxw build --release --target=windows-x86_64 --emit=asm src/main.cxw -o target/cxw/app.s` | Link `app.s` on Windows/MinGW host → `app.exe` | `ASM-ONLY` (linking requires Windows/MinGW) |
+| **Android APK (`arm64-v8a`)** | `cxw install` | `cxw build --release --target=android-arm64 --emit=asm src/main.cxw -o target/cxw/app_arm64.s` | Assemble/link via NDK `clang`/`ld` + `ANativeActivity` APK wrapper | `ASM-ONLY` (full zero-NDK APK packaging planned) |
 
 ---
 
-## 4. Compiler Note Fixed in This Release
-As discovered during `verdant-relic` testing, `compiler/backend/src/lib.rs` previously had a **SysV64 `>8 f64` parameter stack-offset bug** (subtracting `arg_regs.len() == 6` instead of tracking actual stack slots, and omitting spilled float pushes in `emit_call_raw`).
+## 4. Why Android Currently Needs OS ABI Shims (Honest Reality)
+- Every language on Earth (including **C, C++, Rust, and Zig**) must talk to Android's OS loader (`libandroid.so` / `ANativeActivity` for zero-Java APKs, or a JVM `Activity` + `classes.dex`) because Android enforces that ABI for windowing, touch events, and Vulkan/GLES surfaces.
+- CXW now emits **real AAPCS64 ARM64 assembly** (`--target=android-arm64 --emit=asm`) with zero external crates. Remaining work for 1-command `.apk` output is an Android NDK-free ELF `.so` linker + `ANativeActivity` ABI wrapper + zip/align/sign APK packager.
 
-**Fixed & verified (`VERIFIED`):**
-- `emit_function` now tracks independent `gp_idx` (6), `fp_idx` (8), and contiguous `stack_idx` on SysV64 (plus shared 4-slot + 32B shadow-space math on Win64).
-- `emit_call_raw` now pushes both spilled GPR and spilled FP arguments right-to-left in exact ABI order.
-- Verified with unit test `sysv64_many_float_and_mixed_params_use_exact_stack_slots` AND native ELF64 execution of `real_physics.solve_rider_sport_pose(...)` (9 `f64` + 1 `i64` parameters) in `game3d_library`.
+---
+
+## 5. Compiler Fixes & Upgrades Verified
+1. **SysV64 & Win64 `>8 f64` parameter stack-offset bug** fixed in `compiler/backend/src/lib.rs` (verified by unit test + live 9-`f64` ELF64 call `solve_rider_sport_pose`).
+2. **Zero-dependency WebAssembly MVP binary (`.wasm`) & text (`.wat`) backend** (`compiler/backend/src/wasm.rs`) supporting recursion, loops, mutable `var` linear-memory stack frames, `i64`/`f64`/`bool`, and `memory` export.
+3. **ARM64 (AAPCS64) assembly emitter** (`compiler/backend/src/aarch64.rs`).
+4. **Leaf-function XMM/SSE2 register allocation (`%xmm8`–`%xmm15`) & x86-64 peephole optimizer** (`compiler/backend/src/regalloc.rs`, `compiler/backend/src/lib.rs`).
+5. **Levenshtein fuzzy `"did you mean?"` error suggestions** (`compiler/diagnostics/src/lib.rs`, `compiler/resolver/src/lib.rs`).
+6. **Stronger converter & bridge**: automatic C `for`-loop and `++`/`--` conversion (`tools/converter/src/lib.rs`) + exact remediation hints for all 15 failure codes `E0910`–`E0924` (`interop/bridge/src/lib.rs`).

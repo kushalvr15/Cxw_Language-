@@ -70,6 +70,27 @@ impl ConversionFailureKind {
             Self::ValidationFailure => "ValidationFailure",
         }
     }
+
+    /// Actionable developer remediation hint for converting or isolating a failed library.
+    pub fn remediation_hint(self) -> &'static str {
+        match self {
+            Self::UnsupportedLanguageFeature => "extract pure math/logic functions or wrap via 'cxw bridge --strategy=c_abi'",
+            Self::MissingSourceCode => "supply source headers/code for Stage One conversion, or bind binary via 'cxw bridge --strategy=dylib'",
+            Self::ProprietaryRuntimeDependency => "isolate proprietary runtime behind 'cxw bridge --strategy=ipc' or replace with pure CXW stdlib",
+            Self::IncompatibleMemoryModel => "route heap/opaque handles through CXW Arena/Lease boundary adapter ('cxw bridge --strategy=c_abi')",
+            Self::UnsupportedReflection => "replace runtime reflection with static generated CXW bindings or '--strategy=rpc'",
+            Self::DynamicRuntimeDependency => "isolate JVM/CLR/JS runtime in an external worker via 'cxw bridge --strategy=rpc' or '--strategy=wasm'",
+            Self::UnsupportedNativeExtension => "rewrite hot extension kernel in native CXW or isolate via '--strategy=wasm'",
+            Self::ABIIncompatibility => "add explicit C-layout shim struct (repr(C)) and re-run 'cxw bind --manifest=cxw.toml'",
+            Self::MissingDependency => "vendor the dependency locally and verify SHA-256 via 'cxw add <lib> && cxw install'",
+            Self::BehavioralMismatch => "run differential parity tests between original binary and converted CXW module",
+            Self::UnsupportedPlatformFeature => "guard OS-specific calls behind target abstractions or bridge via '--strategy=runtime'",
+            Self::LicenseRestriction => "review license obligations and pass '--approve' explicitly after compliance sign-off",
+            Self::UnsafeTranslation => "manually audit pointer/asm code inside an isolated unsafe wrapper before approving",
+            Self::CompilationFailure => "inspect 'cxw check --diagnostics=json' on the converted source and patch unsupported syntax",
+            Self::ValidationFailure => "run 'cxw test' on the generated adapter tests and compare expected vs actual outputs",
+        }
+    }
 }
 
 /// Structured conversion failure diagnostic record.

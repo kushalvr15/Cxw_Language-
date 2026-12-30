@@ -2,14 +2,18 @@
 //! Supports live SysV64 Linux x86-64 code generation and Win64 ABI emission,
 //! with honest target descriptors for all 6 planned platforms.
 
+mod aarch64;
 mod regalloc;
+mod wasm;
 
 use cxw_diagnostics::{Diagnostic, DiagnosticBag, SourceId, Span};
 use cxw_ir::*;
 use std::collections::BTreeMap;
 use std::fmt::Write;
 
-pub use regalloc::{allocate_registers, RegAlloc, ValueLoc};
+pub use aarch64::emit_aarch64_assembly;
+pub use regalloc::{allocate_registers, allocate_registers_with_xmm, RegAlloc, ValueLoc};
+pub use wasm::{emit_wasm_bytes, emit_wat};
 
 /// Supported target architecture & OS descriptors.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -18,9 +22,11 @@ pub enum TargetTriple {
     WindowsX86_64Msvc,
     WindowsX86_64Gnu,
     LinuxAarch64,
+    AndroidAarch64,
     WindowsAarch64,
     MacosAarch64,
     MacosX86_64,
+    Wasm32,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -28,13 +34,14 @@ pub enum CallingConv {
     SysV64,
     Win64,
     Aapcs64,
+    Wasm,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TargetSupport {
-    /// Codegen + linking + execution verified on this platform.
+    /// Codegen + linking/binary emission verified on this platform.
     NativeEmitter,
-    /// Calling convention & assembly emitter implemented; linking requires Windows/MinGW host.
+    /// Calling convention & assembly emitter implemented; linking requires matching host/NDK/MinGW.
     AsmOnlyCross,
     /// Planned target descriptor; codegen not yet implemented.
     Planned,
@@ -65,9 +72,11 @@ impl TargetTriple {
             "x86_64-pc-windows-msvc" | "windows-x86_64" => TargetTriple::WindowsX86_64Msvc,
             "x86_64-pc-windows-gnu" => TargetTriple::WindowsX86_64Gnu,
             "aarch64-unknown-linux-gnu" | "linux-arm64" => TargetTriple::LinuxAarch64,
+            "aarch64-linux-android" | "android-arm64" => TargetTriple::AndroidAarch64,
             "aarch64-pc-windows-msvc" | "windows-arm64" => TargetTriple::WindowsAarch64,
             "aarch64-apple-darwin" | "macos-arm64" => TargetTriple::MacosAarch64,
             "x86_64-apple-darwin" | "macos-x86_64" => TargetTriple::MacosX86_64,
+            "wasm32-unknown-unknown" | "wasm32" | "wasm" => TargetTriple::Wasm32,
             _ => return None,
         })
     }
@@ -78,9 +87,11 @@ impl TargetTriple {
             TargetTriple::WindowsX86_64Msvc => "x86_64-pc-windows-msvc",
             TargetTriple::WindowsX86_64Gnu => "x86_64-pc-windows-gnu",
             TargetTriple::LinuxAarch64 => "aarch64-unknown-linux-gnu",
+            TargetTriple::AndroidAarch64 => "aarch64-linux-android",
             TargetTriple::WindowsAarch64 => "aarch64-pc-windows-msvc",
             TargetTriple::MacosAarch64 => "aarch64-apple-darwin",
             TargetTriple::MacosX86_64 => "x86_64-apple-darwin",
+            TargetTriple::Wasm32 => "wasm32-unknown-unknown",
         }
     }
 
@@ -88,19 +99,24 @@ impl TargetTriple {
         match self {
             TargetTriple::LinuxX86_64 | TargetTriple::MacosX86_64 => CallingConv::SysV64,
             TargetTriple::WindowsX86_64Msvc | TargetTriple::WindowsX86_64Gnu => CallingConv::Win64,
-            TargetTriple::LinuxAarch64 | TargetTriple::WindowsAarch64 | TargetTriple::MacosAarch64 => {
-                CallingConv::Aapcs64
-            }
+            TargetTriple::LinuxAarch64
+            | TargetTriple::AndroidAarch64
+            | TargetTriple::WindowsAarch64
+            | TargetTriple::MacosAarch64 => CallingConv::Aapcs64,
+            TargetTriple::Wasm32 => CallingConv::Wasm,
         }
     }
 
     pub fn support(self) -> TargetSupport {
         match self {
-            TargetTriple::LinuxX86_64 => TargetSupport::NativeEmitter,
-            TargetTriple::WindowsX86_64Msvc | TargetTriple::WindowsX86_64Gnu => {
-                TargetSupport::AsmOnlyCross
-            }
-            _ => TargetSupport::Planned,
+            TargetTriple::LinuxX86_64 | TargetTriple::Wasm32 => TargetSupport::NativeEmitter,
+            TargetTriple::WindowsX86_64Msvc
+            | TargetTriple::WindowsX86_64Gnu
+            | TargetTriple::LinuxAarch64
+            | TargetTriple::AndroidAarch64
+            | TargetTriple::WindowsAarch64
+            | TargetTriple::MacosAarch64 => TargetSupport::AsmOnlyCross,
+            TargetTriple::MacosX86_64 => TargetSupport::AsmOnlyCross,
         }
     }
 }
@@ -151,7 +167,7 @@ pub fn mangle_symbol(name: &str) -> String {
     }
 }
 
-/// Emits x86-64 GAS AT&T assembly for an [`IrModule`].
+/// Emits target assembly (x86-64 GAS AT&T, AArch64 AAPCS64, or WebAssembly WAT) for an [`IrModule`].
 pub fn emit_assembly(module: &IrModule, target: TargetTriple, debug_info: bool) -> CodegenOutput {
     let mut diagnostics = DiagnosticBag::new();
 
@@ -165,7 +181,7 @@ pub fn emit_assembly(module: &IrModule, target: TargetTriple, debug_info: bool) 
                     target.as_str()
                 ),
             )
-            .with_suggestion("use 'x86_64-unknown-linux-gnu' (verified) or 'x86_64-pc-windows-gnu' (asm emitter)"),
+            .with_suggestion("use 'x86_64-unknown-linux-gnu', 'wasm32-unknown-unknown', or '--emit=asm'"),
         );
         return CodegenOutput {
             target,
@@ -173,6 +189,17 @@ pub fn emit_assembly(module: &IrModule, target: TargetTriple, debug_info: bool) 
             has_main: false,
             diagnostics,
         };
+    }
+
+    if target == TargetTriple::Wasm32 {
+        let assembly = emit_wat(module);
+        let has_main = module.functions.iter().any(|f| f.name.ends_with("::main") || f.name == "main");
+        return CodegenOutput { target, assembly, has_main, diagnostics };
+    }
+
+    if target.abi() == CallingConv::Aapcs64 {
+        let (assembly, has_main) = emit_aarch64_assembly(module, target.as_str());
+        return CodegenOutput { target, assembly, has_main, diagnostics };
     }
 
     let mut fn_param_is_float: BTreeMap<String, Vec<bool>> = BTreeMap::new();
@@ -211,13 +238,64 @@ pub fn emit_assembly(module: &IrModule, target: TargetTriple, debug_info: bool) 
     };
 
     emitter.emit_module(module);
+    let assembly = peephole_x86(&emitter.out);
 
     CodegenOutput {
         target,
-        assembly: emitter.out,
+        assembly,
         has_main: emitter.has_main,
         diagnostics,
     }
+}
+
+/// Fast single-pass x86-64 peephole pass eliminating redundant back-to-back moves & zero loads.
+fn peephole_x86(asm: &str) -> String {
+    let lines: Vec<&str> = asm.lines().collect();
+    let mut out = String::with_capacity(asm.len());
+    let mut prev_mov: Option<(&str, &str, &str)> = None; // (op, src, dst)
+    for line in lines {
+        let t = line.trim();
+        if t.starts_with('.') || t.starts_with('#') || t.is_empty() || t.ends_with(':') {
+            prev_mov = None;
+            out.push_str(line);
+            out.push('\n');
+            continue;
+        }
+        let mut drop_line = false;
+        let mut cur_mov = None;
+        if let Some(rest) = t.strip_prefix("movsd ").or_else(|| t.strip_prefix("mov ")) {
+            let op = if t.starts_with("movsd ") { "movsd" } else { "mov" };
+            if let Some((src, dst)) = rest.split_once(", ") {
+                if src == dst {
+                    drop_line = true;
+                } else if let Some((pop, psrc, pdst)) = prev_mov {
+                    if pop == op && psrc == dst && pdst == src {
+                        drop_line = true;
+                    }
+                }
+                if !drop_line {
+                    cur_mov = Some((op, src, dst));
+                }
+            }
+        }
+        if !drop_line {
+            if let Some(rest) = t.strip_prefix("movabs $0, ") {
+                out.push_str("    xor ");
+                out.push_str(rest);
+                out.push_str(", ");
+                out.push_str(rest);
+                out.push('\n');
+                prev_mov = None;
+            } else {
+                out.push_str(line);
+                out.push('\n');
+                prev_mov = cur_mov;
+            }
+        } else {
+            prev_mov = None;
+        }
+    }
+    out
 }
 
 struct X86Emitter {
@@ -237,7 +315,7 @@ impl X86Emitter {
         match self.abi {
             CallingConv::SysV64 => &["%rdi", "%rsi", "%rdx", "%rcx", "%r8", "%r9"],
             CallingConv::Win64 => &["%rcx", "%rdx", "%r8", "%r9"],
-            CallingConv::Aapcs64 => &[],
+            CallingConv::Aapcs64 | CallingConv::Wasm => &[],
         }
     }
 
@@ -310,6 +388,7 @@ impl X86Emitter {
     fn loc_str(loc: ValueLoc) -> String {
         match loc {
             ValueLoc::Reg(r) => r.to_string(),
+            ValueLoc::Xmm(xr) => xr.to_string(),
             ValueLoc::Stack(off) => format!("{}(%rbp)", off),
         }
     }
@@ -318,6 +397,7 @@ impl X86Emitter {
         match loc {
             ValueLoc::Reg(r) if r == scratch => {}
             ValueLoc::Reg(r) => writeln!(self.out, "    mov {}, {}", r, scratch).unwrap(),
+            ValueLoc::Xmm(xr) => writeln!(self.out, "    movq {}, {}", xr, scratch).unwrap(),
             ValueLoc::Stack(off) => writeln!(self.out, "    mov {}(%rbp), {}", off, scratch).unwrap(),
         }
     }
@@ -326,6 +406,7 @@ impl X86Emitter {
         match loc {
             ValueLoc::Reg(r) if r == src_reg => {}
             ValueLoc::Reg(r) => writeln!(self.out, "    mov {}, {}", src_reg, r).unwrap(),
+            ValueLoc::Xmm(xr) => writeln!(self.out, "    movq {}, {}", src_reg, xr).unwrap(),
             ValueLoc::Stack(off) => writeln!(self.out, "    mov {}, {}(%rbp)", src_reg, off).unwrap(),
         }
     }
@@ -333,6 +414,8 @@ impl X86Emitter {
     fn load_xmm(&mut self, loc: ValueLoc, xmm: &str) {
         match loc {
             ValueLoc::Stack(off) => writeln!(self.out, "    movsd {}(%rbp), {}", off, xmm).unwrap(),
+            ValueLoc::Xmm(xr) if xr == xmm => {}
+            ValueLoc::Xmm(xr) => writeln!(self.out, "    movsd {}, {}", xr, xmm).unwrap(),
             ValueLoc::Reg(r) => writeln!(self.out, "    movq {}, {}", r, xmm).unwrap(),
         }
     }
@@ -340,6 +423,8 @@ impl X86Emitter {
     fn store_xmm(&mut self, xmm: &str, loc: ValueLoc) {
         match loc {
             ValueLoc::Stack(off) => writeln!(self.out, "    movsd {}, {}(%rbp)", xmm, off).unwrap(),
+            ValueLoc::Xmm(xr) if xr == xmm => {}
+            ValueLoc::Xmm(xr) => writeln!(self.out, "    movsd {}, {}", xmm, xr).unwrap(),
             ValueLoc::Reg(r) => writeln!(self.out, "    movq {}, {}", xmm, r).unwrap(),
         }
     }
@@ -370,7 +455,7 @@ impl X86Emitter {
         }
         writeln!(self.out, "{}:", sym).unwrap();
 
-        let ra = allocate_registers(func);
+        let ra = allocate_registers_with_xmm(func, self.abi == CallingConv::SysV64);
         let mut val_types: BTreeMap<ValueId, IrType> = BTreeMap::new();
         for (vid, _, ty) in &func.params {
             val_types.insert(*vid, ty.clone());
@@ -484,6 +569,7 @@ impl X86Emitter {
                     if v == 0 {
                         match loc {
                             ValueLoc::Reg(r) => writeln!(self.out, "    xor {}, {}", r, r).unwrap(),
+                            ValueLoc::Xmm(xr) => writeln!(self.out, "    xorpd {}, {}", xr, xr).unwrap(),
                             ValueLoc::Stack(off) => writeln!(self.out, "    movq $0, {}(%rbp)", off).unwrap(),
                         }
                     } else if let ValueLoc::Reg(r) = loc {
@@ -499,6 +585,10 @@ impl X86Emitter {
                     let imm = if *b { 1 } else { 0 };
                     match loc {
                         ValueLoc::Reg(r) => writeln!(self.out, "    mov ${}, {}", imm, r).unwrap(),
+                        ValueLoc::Xmm(xr) => {
+                            writeln!(self.out, "    mov ${}, %rax", imm).unwrap();
+                            writeln!(self.out, "    movq %rax, {}", xr).unwrap();
+                        }
                         ValueLoc::Stack(off) => writeln!(self.out, "    movq ${}, {}(%rbp)", imm, off).unwrap(),
                     }
                 }
@@ -507,6 +597,7 @@ impl X86Emitter {
                 if let Some(loc) = dst_loc {
                     match loc {
                         ValueLoc::Reg(r) => writeln!(self.out, "    xor {}, {}", r, r).unwrap(),
+                        ValueLoc::Xmm(xr) => writeln!(self.out, "    xorpd {}, {}", xr, xr).unwrap(),
                         ValueLoc::Stack(off) => writeln!(self.out, "    movq $0, {}(%rbp)", off).unwrap(),
                     }
                 }
@@ -526,9 +617,18 @@ impl X86Emitter {
             IrOp::ConstFloat(raw) => {
                 if let Some(loc) = dst_loc {
                     let val = parse_float_literal(raw);
-                    let bits = val.to_bits() as i64;
-                    writeln!(self.out, "    movabs ${}, %rax", bits).unwrap();
-                    self.store_val("%rax", loc);
+                    if val == 0.0 && val.is_sign_positive() {
+                        if let ValueLoc::Xmm(xr) = loc {
+                            writeln!(self.out, "    xorpd {}, {}", xr, xr).unwrap();
+                        } else {
+                            writeln!(self.out, "    movq $0, %rax").unwrap();
+                            self.store_val("%rax", loc);
+                        }
+                    } else {
+                        let bits = val.to_bits() as i64;
+                        writeln!(self.out, "    movabs ${}, %rax", bits).unwrap();
+                        self.store_val("%rax", loc);
+                    }
                 }
             }
             IrOp::Copy(src) | IrOp::Move { src } => {
@@ -539,11 +639,20 @@ impl X86Emitter {
                             (ValueLoc::Reg(sr), ValueLoc::Reg(dr)) => {
                                 writeln!(self.out, "    mov {}, {}", sr, dr).unwrap();
                             }
+                            (ValueLoc::Xmm(sx), ValueLoc::Xmm(dx)) => {
+                                writeln!(self.out, "    movsd {}, {}", sx, dx).unwrap();
+                            }
                             (ValueLoc::Reg(sr), ValueLoc::Stack(off)) => {
                                 writeln!(self.out, "    mov {}, {}(%rbp)", sr, off).unwrap();
                             }
                             (ValueLoc::Stack(off), ValueLoc::Reg(dr)) => {
                                 writeln!(self.out, "    mov {}(%rbp), {}", off, dr).unwrap();
+                            }
+                            (ValueLoc::Xmm(sx), ValueLoc::Stack(off)) => {
+                                writeln!(self.out, "    movsd {}, {}(%rbp)", sx, off).unwrap();
+                            }
+                            (ValueLoc::Stack(off), ValueLoc::Xmm(dx)) => {
+                                writeln!(self.out, "    movsd {}(%rbp), {}", off, dx).unwrap();
                             }
                             _ => {
                                 self.load_val(sloc, "%rax");
@@ -614,6 +723,10 @@ impl X86Emitter {
                         }
                         ValueLoc::Reg(r) => {
                             self.store_val(r, loc);
+                        }
+                        ValueLoc::Xmm(xr) => {
+                            writeln!(self.out, "    movq {}, %rax", xr).unwrap();
+                            self.store_val("%rax", loc);
                         }
                     }
                 }
@@ -991,6 +1104,10 @@ impl X86Emitter {
                 let c = locs[cond];
                 match c {
                     ValueLoc::Reg(r) => writeln!(self.out, "    test {}, {}", r, r).unwrap(),
+                    ValueLoc::Xmm(xr) => {
+                        writeln!(self.out, "    movq {}, %rax", xr).unwrap();
+                        writeln!(self.out, "    test %rax, %rax").unwrap();
+                    }
                     ValueLoc::Stack(off) => {
                         writeln!(self.out, "    mov {}(%rbp), %rax", off).unwrap();
                         writeln!(self.out, "    test %rax, %rax").unwrap();
@@ -1190,9 +1307,43 @@ mod tests {
     }
 
     #[test]
-    fn planned_arm64_target_reports_e0801_honestly() {
-        let module = IrModule { format_version: "0.1", functions: vec![] };
-        let out = emit_assembly(&module, TargetTriple::LinuxAarch64, false);
-        assert!(out.diagnostics.items().iter().any(|d| d.code == "E0801"));
+    fn arm64_and_wasm32_emit_real_code_with_zero_external_deps() {
+        let module = IrModule {
+            format_version: "0.1",
+            functions: vec![IrFunction {
+                name: "demo::add".into(),
+                is_gpu_kernel: false,
+                params: vec![
+                    (ValueId(0), "a".into(), IrType::I64),
+                    (ValueId(1), "b".into(), IrType::I64),
+                ],
+                ret_ty: IrType::I64,
+                effects: Vec::new(),
+                next_val: 3,
+                blocks: vec![BasicBlock {
+                    id: BlockId(0),
+                    label: "entry".into(),
+                    insts: vec![IrInst {
+                        dst: Some(ValueId(2)),
+                        ty: IrType::I64,
+                        op: IrOp::BinOp { op: IrBinOp::Add, lhs: ValueId(0), rhs: ValueId(1) },
+                        loc: None,
+                    }],
+                    terminator: Terminator::Ret(Some(ValueId(2))),
+                }],
+            }],
+        };
+        let arm = emit_assembly(&module, TargetTriple::AndroidAarch64, false);
+        assert!(!arm.diagnostics.has_errors());
+        assert!(arm.assembly.contains("stp x29, x30, [sp, #-16]!"));
+        assert!(arm.assembly.contains("add x9, x9, x10"));
+
+        let wat = emit_assembly(&module, TargetTriple::Wasm32, false);
+        assert!(!wat.diagnostics.has_errors());
+        assert!(wat.assembly.contains("(module"));
+        assert!(wat.assembly.contains("(export \"add\")"));
+
+        let wasm_bytes = emit_wasm_bytes(&module);
+        assert_eq!(&wasm_bytes[0..8], &[0x00, 0x61, 0x73, 0x6D, 0x01, 0x00, 0x00, 0x00]);
     }
 }
