@@ -1,0 +1,88 @@
+-- CXW 3D Game Engine — Split-Sum IBL & Physically-Based Reflections (std.game3d.ibl)
+-- Unreal Engine 4/5 Karis (2013) Split-Sum approximation + Fdez-Aguera (2019)
+-- multi-scattering energy compensation for realistic metals, clearcoat paint,
+-- wet asphalt, glass visors, and soft sky-bounce irradiance.
+unit std.game3d.ibl
+
+use std.game3d.math3d
+use std.game3d.environment
+
+-- Exact Unreal Engine 4/5 mobile EnvBRDF LUT analytic approximation (Karis 2013).
+-- Writes (scale, bias) into out_sb (f64[2]) so F_ibl = F0 * scale + bias.
+pub op ibl_env_brdf_approx(roughness: f64, n_dot_v: f64, out_sb: i64) -> ()
+    bind r: f64 = math3d.clamp_f64(roughness, 0.04, 1.0)
+    bind nv: f64 = math3d.saturate(n_dot_v)
+    -- c0 = (-1, -0.0275, -0.572, 0.022), c1 = (1, 0.0425, 1.04, -0.04)
+    bind rx: f64 = r * -1.0 + 1.0
+    bind ry: f64 = r * -0.0275 + 0.0425
+    bind rz: f64 = r * -0.572 + 1.04
+    bind rw: f64 = r * 0.022 - 0.04
+    bind a004: f64 = math3d.min_f64(rx * rx, math3d.exp_f64(-9.28 * nv)) * rx + ry
+    rt_store_f64(out_sb, 0, math3d.saturate(-1.04 * a004 + rz))
+    rt_store_f64(out_sb, 1, math3d.saturate(1.04 * a004 + rw))
+
+-- Fresnel with roughness attenuation (Lagarde / Sebastien) for accurate grazing IBL reflections
+pub op ibl_fresnel_roughness(cos_theta: f64, f0: f64, roughness: f64) -> f64
+    bind inv_r: f64 = 1.0 - math3d.saturate(roughness)
+    bind max_f: f64 = math3d.max_f64(inv_r, f0)
+    bind x: f64 = math3d.saturate(1.0 - cos_theta)
+    bind x2: f64 = x * x
+    give f0 + (max_f - f0) * (x2 * x2 * x)
+
+-- Multi-scattering energy compensation multiplier (prevents unnaturally dark rough metals)
+pub op ibl_multiscatter_gain(f0: f64, scale: f64, bias: f64) -> f64
+    bind ess: f64 = math3d.clamp_f64(scale + bias, 0.05, 1.0)
+    bind ems: f64 = 1.0 - ess
+    bind favg: f64 = f0 + (1.0 - f0) / 21.0
+    give 1.0 + favg * ems / math3d.max_f64(0.05, 1.0 - favg * ems)
+
+-- Evaluates smooth diffuse sky/ground hemisphere irradiance into out_rgb (vec3).
+-- Uses upper sky dome, warm horizon band, and earthy ground bounce.
+pub op ibl_eval_irradiance(nx: f64, ny: f64, nz: f64, sun_dir: i64, mood: f64, out_rgb: i64) -> ()
+    bind sx: f64 = rt_load_f64(sun_dir, 0)
+    bind sy: f64 = rt_load_f64(sun_dir, 1)
+    bind sz: f64 = rt_load_f64(sun_dir, 2)
+    bind up_t: f64 = math3d.saturate(ny * 0.5 + 0.5)
+    bind sun_align: f64 = math3d.saturate(nx * sx + ny * sy + nz * sz)
+    -- Sky zenith vs ground bounce
+    bind sky_r: f64 = math3d.lerp(0.18, 0.24, mood)
+    bind sky_g: f64 = math3d.lerp(0.28, 0.24, mood)
+    bind sky_b: f64 = math3d.lerp(0.56, 0.42, mood)
+    bind gnd_r: f64 = 0.09
+    bind gnd_g: f64 = 0.075
+    bind gnd_b: f64 = 0.055
+    var r: f64 = math3d.lerp(gnd_r, sky_r, up_t)
+    var g: f64 = math3d.lerp(gnd_g, sky_g, up_t)
+    var b: f64 = math3d.lerp(gnd_b, sky_b, up_t)
+    -- Subtle warm directional horizon bounce
+    bind hz: f64 = (1.0 - math3d.abs_f64(ny)) * (0.35 + sun_align * 0.65) * 0.18
+    r = r + hz * math3d.lerp(0.85, 1.35, mood)
+    g = g + hz * math3d.lerp(0.82, 0.72, mood)
+    b = b + hz * math3d.lerp(0.95, 0.42, mood)
+    rt_store_f64(out_rgb, 0, r)
+    rt_store_f64(out_rgb, 1, g)
+    rt_store_f64(out_rgb, 2, b)
+
+-- Evaluates prefiltered specular environment reflection along reflection vector R.
+-- Blends crisp cloud/sun reflection (rough=0) toward smooth sky irradiance (rough=1).
+pub op ibl_eval_specular_env(rx: f64, ry: f64, rz: f64, roughness: f64, sun_dir: i64, mood: f64, out_rgb: i64) -> ()
+    bind sx: f64 = rt_load_f64(sun_dir, 0)
+    bind sy: f64 = rt_load_f64(sun_dir, 1)
+    bind sz: f64 = rt_load_f64(sun_dir, 2)
+    bind r_sharp: i64 = math3d.vec3_zero()
+    bind r_blur: i64 = math3d.vec3_zero()
+    when ry >= -0.02
+        environment.env_eval_sky_clouds(rx, math3d.max_f64(0.0, ry), rz, sx, sy, sz, mood, r_sharp)
+    else
+        -- Ground hemisphere reflection (warm asphalt/earth bounce)
+        bind gt: f64 = math3d.saturate(-ry * 2.0)
+        rt_store_f64(r_sharp, 0, math3d.lerp(0.20, 0.04, gt))
+        rt_store_f64(r_sharp, 1, math3d.lerp(0.16, 0.035, gt))
+        rt_store_f64(r_sharp, 2, math3d.lerp(0.13, 0.030, gt))
+    ibl_eval_irradiance(rx, ry, rz, sun_dir, mood, r_blur)
+    bind blur_t: f64 = math3d.saturate(roughness * roughness)
+    rt_store_f64(out_rgb, 0, math3d.lerp(rt_load_f64(r_sharp, 0), rt_load_f64(r_blur, 0) * 1.4, blur_t))
+    rt_store_f64(out_rgb, 1, math3d.lerp(rt_load_f64(r_sharp, 1), rt_load_f64(r_blur, 1) * 1.4, blur_t))
+    rt_store_f64(out_rgb, 2, math3d.lerp(rt_load_f64(r_sharp, 2), rt_load_f64(r_blur, 2) * 1.4, blur_t))
+    math3d.vec3_free(r_sharp)
+    math3d.vec3_free(r_blur)

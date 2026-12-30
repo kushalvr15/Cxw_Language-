@@ -5,7 +5,7 @@ Pure native CXW 3D game engine standard library (**zero Python, zero libc, zero 
 - **Mobile-first**: tailored for Android (**Vulkan** primary / GLES3 fallback) and iOS (**Metal** primary) with TBDR transient attachments, ASTC/ETC2 compression budgeting, Dynamic Resolution Scaling (DRS), thermal throttling governor, and notch-aware multi-touch HUD layouts.
 - **Web 3D ready**: Three.js-style WebGPU/WebGL2 scene descriptor export plus quantized `i16` binary delta-state compression so servers send only changed entities (minimal server CPU & bandwidth) while browsers interpolate smoothly.
 - **Honest verification status**:
-  - `VERIFIED` (CPU execution, native static ELF64 x86-64 binaries): all 24 modules under `std/game3d/`, SSE2 `f64` heap/sqrt/bitcast runtime intrinsics, and `compiler/linker/tests/game3d_library.rs`.
+  - `VERIFIED` (CPU execution, native static ELF64 x86-64 binaries): all 29 modules under `std/game3d/`, SSE2 `f64` heap/sqrt/bitcast runtime intrinsics, and `compiler/linker/tests/game3d_library.rs`.
   - `PLANNED / BLOCKED` (requires target hardware/SDKs): final Android NDK/Vulkan APK packaging, iOS Xcode/Metal IPA packaging, and browser WebGPU/WebGL2 runtime shells.
 
 ## Runtime Intrinsics Added
@@ -34,6 +34,11 @@ Minimal pure-SSE2 / x86-64 freestanding helpers in `runtime/filesystem/io.s` (re
 | `std.game3d.environment` | Rayleigh/Mie day & sunset skybox, volumetric FBM cumulus clouds, sun god-ray scatter, height-based exponential fog, bloom boost, vignette |
 | `std.game3d.terrain` | Procedural heightmap terrain (rolling valleys, winding paths, cliff ridges), finite-difference normals, grass/path/rock slope splatting |
 | `std.game3d.foliage` | Branching broadleaf trees (flared roots, limbs, layered crowns), tropical palm trees, swaying grass tufts, wildflowers, backlit leaf translucency |
+| `std.game3d.ibl` | Unreal-style Split-Sum EnvBRDF approximation, multi-scattering energy compensation, sky/ground irradiance & prefiltered specular reflection |
+| `std.game3d.ssao` | Halton low-discrepancy sampling, 8-tap range-checked depth SSAO, bilateral blur weights, ground contact AO |
+| `std.game3d.postfx` | Physical EV100 auto-exposure, soft-knee bloom, TAA Halton jitter & variance clamp, AgX tone mapping, DoF CoC, film grain |
+| `std.game3d.raytracer` | Analytic ray-sphere/plane intersection, dielectric Schlick Fresnel, reflection vectors, and smooth-union SDF sculpting primitives |
+| `std.game3d.shader_gen` | Hardware GPU PBR shader code generator emitting GLSL 450 (Vulkan), WGSL (WebGPU), and MSL (iOS/macOS Metal TBDR) |
 | `std.game3d.culling` | Back-face, 6-plane frustum (sphere & AABB p-vertex), screen-pixel coverage culling, software Hi-Z coarse occlusion depth grid, PVS sector bitmask, cull telemetry |
 | `std.game3d.spatial` | AABB overlap/merge/surface-area, Slab ray-AABB intersection, O(1) 2D spatial hash grid |
 | `std.game3d.lod` | Screen-coverage LOD0..LOD3/Impostor/Culled with hysteresis band, thermal LOD bias, material state-key draw-call batch sorter |

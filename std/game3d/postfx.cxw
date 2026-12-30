@@ -1,0 +1,68 @@
+-- CXW 3D Game Engine — Cinematic Post-Processing & TAA (std.game3d.postfx)
+-- Physical EV100 auto-exposure, AgX-inspired & ACES filmic tone curves,
+-- soft-knee bloom thresholding, Temporal Anti-Aliasing (TAA) Halton jitter &
+-- variance clamping, physical Depth-of-Field Circle-of-Confusion, and film grain.
+unit std.game3d.postfx
+
+use std.game3d.math3d
+use std.game3d.ssao
+
+-- Converts photographic EV100 (e.g. 15 = sunny daylight, 7 = sunset, 2 = night street)
+-- into linear exposure multiplier (Sunny 16 rule).
+pub op ev100_to_exposure(ev100: f64) -> f64
+    bind max_lum: f64 = 1.2 * math3d.pow_f64(2.0, ev100)
+    when max_lum <= math3d.eps()
+        give 1.0
+    give 1.0 / max_lum
+
+-- Smooth temporal auto-exposure adaptation toward target scene EV
+pub op auto_exposure_adapt(current_exp: f64, target_exp: f64, speed: f64, dt: f64) -> f64
+    give math3d.damp(current_exp, target_exp, speed, dt)
+
+-- Soft-knee HDR bloom prefilter threshold (eliminates harsh specular popping)
+pub op bloom_soft_knee(hdr_lum: f64, threshold: f64, knee: f64) -> f64
+    bind soft: f64 = math3d.clamp_f64(hdr_lum - threshold + knee, 0.0, 2.0 * knee)
+    bind soft_sq: f64 = (soft * soft) / (4.0 * knee + 0.00001)
+    bind contrib: f64 = math3d.max_f64(soft_sq, hdr_lum - threshold)
+    when hdr_lum <= 0.00001
+        give 0.0
+    give math3d.max_f64(0.0, contrib) / hdr_lum
+
+-- Generates Halton(2,3) sub-pixel TAA camera jitter in [-0.5, +0.5] pixels (out_xy f64[2])
+pub op taa_halton_jitter(frame_index: i64, out_xy: i64) -> ()
+    bind idx: i64 = (frame_index % 16) + 1
+    rt_store_f64(out_xy, 0, ssao.halton(idx, 2) - 0.5)
+    rt_store_f64(out_xy, 1, ssao.halton(idx, 3) - 0.5)
+
+-- Clamps TAA history sample into current neighborhood [min_c, max_c] to eliminate ghosting
+pub op taa_variance_clamp_blend(cur: f64, history: f64, nbr_min: f64, nbr_max: f64, feedback: f64) -> f64
+    bind clamped_h: f64 = math3d.clamp_f64(history, nbr_min, nbr_max)
+    give math3d.lerp(cur, clamped_h, math3d.clamp_f64(feedback, 0.0, 0.95))
+
+-- AgX-inspired smooth filmic highlight rolloff (preserves rich saturated sunlit reds/golds!)
+pub op tonemap_agx_channel(x: f64) -> f64
+    bind v: f64 = math3d.max_f64(0.0, x)
+    bind log_v: f64 = math3d.ln_f64(v + 0.0001) / math3d.ln2()
+    bind n: f64 = math3d.saturate((log_v + 12.47393) / 16.5)
+    -- Smooth sigmoid contrast curve
+    bind n2: f64 = n * n
+    bind n3: f64 = n2 * n
+    give math3d.saturate(n2 * (3.0 - 2.0 * n) * 0.65 + n3 * (6.0 * n2 - 15.0 * n + 10.0) * 0.35)
+
+-- Physical thin-lens Depth-of-Field Circle-of-Confusion radius (in normalized units)
+pub op dof_coc_radius(dist_m: f64, focus_dist_m: f64, focal_len_mm: f64, aperture_fstop: f64) -> f64
+    when dist_m <= 0.05 or focus_dist_m <= 0.05 or aperture_fstop <= 0.5
+        give 0.0
+    bind f_m: f64 = focal_len_mm * 0.001
+    bind diff: f64 = math3d.abs_f64(dist_m - focus_dist_m)
+    bind numer: f64 = f_m * f_m * diff
+    bind denom: f64 = aperture_fstop * dist_m * math3d.max_f64(0.1, focus_dist_m - f_m)
+    give math3d.saturate((numer / denom) * 18.0)
+
+-- Subtle luminance-weighted photographic film grain to prevent gradient banding
+pub op film_grain(x: i64, y: i64, frame: i64, strength: f64) -> f64
+    var n: i64 = x * 374761393 + y * 668265263 + frame * 1442695041
+    n = (n ^ (n >> 13)) * 1274126177
+    n = n ^ (n >> 16)
+    bind u: f64 = ((n & 65535) as f64) / 65535.0 - 0.5
+    give u * strength

@@ -53,6 +53,11 @@ fn load_game3d_files() -> Vec<(String, String)> {
         "std/game3d/environment.cxw",
         "std/game3d/terrain.cxw",
         "std/game3d/foliage.cxw",
+        "std/game3d/ibl.cxw",
+        "std/game3d/ssao.cxw",
+        "std/game3d/postfx.cxw",
+        "std/game3d/raytracer.cxw",
+        "std/game3d/shader_gen.cxw",
     ];
     rels.iter()
         .map(|r| {
@@ -155,6 +160,11 @@ use std.game3d.shadows
 use std.game3d.environment
 use std.game3d.terrain
 use std.game3d.foliage
+use std.game3d.ibl
+use std.game3d.ssao
+use std.game3d.postfx
+use std.game3d.raytracer
+use std.game3d.shader_gen
 
 op main() -> i32
     var fails: i32 = 0
@@ -391,11 +401,40 @@ op main() -> i32
         println_text("FAIL aaa_upgrades")
         fails += 1
 
+    -- 16. Split-sum IBL, SSAO/Halton, EV100/TAA/AgX postfx, SDF raytracer, and GPU PBR shader gen
+    bind sb_out: i64 = math3d.fbuf_new(2)
+    ibl.ibl_env_brdf_approx(0.25, 0.85, sb_out)
+    bind ms_gain: f64 = ibl.ibl_multiscatter_gain(0.9, rt_load_f64(sb_out, 0), rt_load_f64(sb_out, 1))
+    math3d.fbuf_free(sb_out)
+    bind jit: i64 = math3d.fbuf_new(2)
+    postfx.taa_halton_jitter(3, jit)
+    bind jx: f64 = rt_load_f64(jit, 0)
+    math3d.fbuf_free(jit)
+    bind ev_day: f64 = postfx.ev100_to_exposure(14.0)
+    bind agx_m: f64 = postfx.tonemap_agx_channel(1.0)
+    bind r_o: i64 = math3d.vec3_new(0.0, 0.0, 5.0)
+    bind r_d: i64 = math3d.vec3_new(0.0, 0.0, -1.0)
+    bind r_hit: f64 = raytracer.ray_sphere_hit(r_o, r_d, 0.0, 0.0, 0.0, 1.0, 0.01)
+    math3d.vec3_free(r_o)
+    math3d.vec3_free(r_d)
+    bind smin_v: f64 = raytracer.sdf_smin(0.2, 0.25, 0.3)
+    bind glsl_b: i64 = shader_gen.generate_pbr_shader(shader_gen.SHADER_GLSL_VULKAN)
+    bind wgsl_b: i64 = shader_gen.generate_pbr_shader(shader_gen.SHADER_WGSL_WEBGPU)
+    bind msl_b: i64 = shader_gen.generate_pbr_shader(shader_gen.SHADER_MSL_METAL)
+    bind sh_ok: bool = byte_buf.sbuf_len(glsl_b) > 200 and byte_buf.sbuf_len(wgsl_b) > 100 and byte_buf.sbuf_len(msl_b) > 100
+    byte_buf.sbuf_free(glsl_b)
+    byte_buf.sbuf_free(wgsl_b)
+    byte_buf.sbuf_free(msl_b)
+    bind ao_g: f64 = ssao.contact_ao_ground(0.0, 0.0, 0.5, 0.7)
+    when ms_gain < 1.0 or ev_day <= 0.0 or agx_m <= 0.2 or agx_m > 1.0 or math3d.abs_f64(r_hit - 4.0) > 0.01 or smin_v >= 0.2 or !sh_ok or ao_g >= 0.5 or jx < -0.5 or jx > 0.5
+        println_text("FAIL ibl_ssao_postfx_ray_shader")
+        fails += 1
+
     when fails == 0
-        println_text("ALL_15_GAME3D_CHECKS_PASS")
+        println_text("ALL_16_GAME3D_CHECKS_PASS")
     give fails
 "#;
     let (ec, stdout) = compile_and_run_game3d("game3d_verify", "tests/game3d_verify.cxw", driver);
     assert_eq!(ec, 0, "game3d_verify failed with exit {}:\n{}", ec, stdout);
-    assert!(stdout.contains("ALL_15_GAME3D_CHECKS_PASS"), "stdout:\n{}", stdout);
+    assert!(stdout.contains("ALL_16_GAME3D_CHECKS_PASS"), "stdout:\n{}", stdout);
 }

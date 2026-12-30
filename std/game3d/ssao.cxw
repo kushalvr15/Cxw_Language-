@@ -1,0 +1,62 @@
+-- CXW 3D Game Engine — Screen-Space Ambient Occlusion (std.game3d.ssao)
+-- Low-discrepancy Halton/Hammersley sampling, range-checked depth SSAO,
+-- edge-preserving bilateral depth blur, and micro contact-shadow helpers.
+unit std.game3d.ssao
+
+use std.game3d.math3d
+
+-- Radical inverse Halton sequence in base 2 or base 3 (low-discrepancy quasi-random sampling)
+pub op halton(index: i64, base: i64) -> f64
+    var f: f64 = 1.0
+    var r: f64 = 0.0
+    var i: i64 = index
+    loop while i > 0
+        f = f / (base as f64)
+        r = r + f * ((i % base) as f64)
+        i = i / base
+    give r
+
+-- Computes a fast 8-tap screen-space ambient occlusion factor in [0.15 .. 1.0]
+-- using the depth buffer around pixel (px, py) with range-check smoothstep to avoid halos.
+pub op ssao_sample_depth(zbuf: i64, width: i64, height: i64, px: i64, py: i64, radius_px: i64, range_m: f64) -> f64
+    when px < 0 or px >= width or py < 0 or py >= height
+        give 1.0
+    bind center_z: f64 = rt_load_f64(zbuf, py * width + px)
+    when center_z > 500.0
+        give 1.0
+    var occ: f64 = 0.0
+    var s: i64 = 0
+    loop while s < 8
+        bind ang: f64 = (s as f64) * 0.7853981633974483
+        bind rad: f64 = (radius_px as f64) * (0.45 + 0.55 * halton(s + 1, 2))
+        var sx: i64 = px + (math3d.cos_f64(ang) * rad) as i64
+        var sy: i64 = py + (math3d.sin_f64(ang) * rad) as i64
+        when sx < 0
+            sx = 0
+        when sx >= width
+            sx = width - 1
+        when sy < 0
+            sy = 0
+        when sy >= height
+            sy = height - 1
+        bind sz: f64 = rt_load_f64(zbuf, sy * width + sx)
+        bind dz: f64 = center_z - sz
+        when dz > 0.025 and dz < range_m
+            bind fall: f64 = 1.0 - math3d.smoothstep(range_m * 0.25, range_m, dz)
+            occ = occ + fall
+        s += 1
+    give math3d.clamp_f64(1.0 - (occ / 8.0) * 0.85, 0.15, 1.0)
+
+-- Edge-preserving bilateral blur weight for smoothing SSAO without bleeding across silhouettes
+pub op ssao_bilateral_weight(spatial_dist: f64, depth_diff: f64, sigma_spatial: f64, sigma_depth: f64) -> f64
+    bind ws: f64 = math3d.exp_f64(-(spatial_dist * spatial_dist) / (2.0 * sigma_spatial * sigma_spatial + 0.0001))
+    bind wd: f64 = math3d.exp_f64(-(depth_diff * depth_diff) / (2.0 * sigma_depth * sigma_depth + 0.0001))
+    give ws * wd
+
+-- Crevice darkening multiplier from world-space AO radius (contact occlusion near ground)
+pub op contact_ao_ground(world_y: f64, ground_y: f64, ao_height: f64, strength: f64) -> f64
+    when ao_height <= math3d.eps()
+        give 1.0
+    bind h: f64 = math3d.max_f64(0.0, world_y - ground_y)
+    bind t: f64 = math3d.smoothstep(0.0, ao_height, h)
+    give math3d.lerp(1.0 - math3d.saturate(strength), 1.0, t)

@@ -15,7 +15,7 @@ CXW is an independent, strongly typed, indentation-aware, general-purpose and AI
 | Formal Specs (Lang, Grammar, Memory, IR, Compiler, Runtime, Interop, Security, GPU, Bootstrap) | `docs/*.md` | VERIFIED |
 | Compiler Pipeline (Phases 1–4 + SSE2 `f64`/`f32` + loop-aware linear-scan regalloc) | `compiler/*` | VERIFIED (Linux x86-64) / ASM-TESTED (Win64) |
 | Freestanding Modular Linux Runtime (`argv`, file I/O, `i64`/`u8`/`memcpy`, `println_f64`, `f64` heap/sqrt/bitcast, `mmap` heap) | `runtime/*` | VERIFIED (zero libc / zero Rust runtime) |
-| Native CXW Standard Library (14 modules + 24 `std/game3d/*` 3D engine modules) | `std/*`, `docs/game3d.md` | VERIFIED (pure `.cxw` CPU ELF64; Android/iOS/WebGPU device backends planned) |
+| Native CXW Standard Library (14 modules + 29 `std/game3d/*` 3D engine modules) | `std/*`, `docs/game3d.md` | VERIFIED (pure `.cxw` CPU ELF64; Android/iOS/WebGPU device backends planned) |
 | Project Manager, `cxw.toml` (`[dependency_status]`), SHA-256 & Formatter | `tools/package_manager`, `tools/formatter` | VERIFIED |
 | Conversion-First & Automatic Language Bridge (`E0910`–`E0924`, 7 strategies, 11 adapters, partial conversion, zero Python) | `interop/c_abi`, `interop/bridge`, `tools/bindgen`, `tools/converter` | VERIFIED |
 | GPU Abstraction, `vram_pool` (6144 MB), AI Autodiff/RAG & ECS | `runtime/gpu` | VERIFIED (CPU execution) / `BLOCKED` (physical GPU hardware absent in VM) |

@@ -1,0 +1,99 @@
+-- CXW 3D Game Engine — Physically-Based Ray Tracing & SDF Core (std.game3d.raytracer)
+-- Exact analytic ray-sphere, ray-plane, ray-box (with exact surface normal),
+-- Fresnel Schlick refraction (glass visors, water, puddles), smooth-union SDF
+-- sculpting (organic bikes/humans/rocks instead of hard boxes), and ray bounce helpers.
+unit std.game3d.raytracer
+
+use std.game3d.math3d
+
+-- Exact Ray-Sphere intersection returning smallest t > t_min, or -1.0 on miss.
+-- Uses Vec3 handles for ray origin/dir so all arguments stay inside SysV64 GPR/XMM registers.
+pub op ray_sphere_hit(ray_o: i64, ray_d: i64, cx: f64, cy: f64, cz: f64, radius: f64, t_min: f64) -> f64
+    bind ocx: f64 = rt_load_f64(ray_o, 0) - cx
+    bind ocy: f64 = rt_load_f64(ray_o, 1) - cy
+    bind ocz: f64 = rt_load_f64(ray_o, 2) - cz
+    bind dx: f64 = rt_load_f64(ray_d, 0)
+    bind dy: f64 = rt_load_f64(ray_d, 1)
+    bind dz: f64 = rt_load_f64(ray_d, 2)
+    bind half_b: f64 = ocx * dx + ocy * dy + ocz * dz
+    bind c: f64 = ocx * ocx + ocy * ocy + ocz * ocz - radius * radius
+    bind disc: f64 = half_b * half_b - c
+    when disc < 0.0
+        give -1.0
+    bind sq: f64 = math3d.sqrt_f64(disc)
+    bind t0: f64 = -half_b - sq
+    when t0 > t_min
+        give t0
+    bind t1: f64 = -half_b + sq
+    when t1 > t_min
+        give t1
+    give -1.0
+
+-- Exact Ray-Plane (y = plane_y) intersection returning t > t_min, or -1.0.
+pub op ray_plane_y_hit(oy: f64, dy: f64, plane_y: f64, t_min: f64) -> f64
+    when math3d.abs_f64(dy) < 0.00001
+        give -1.0
+    bind t: f64 = (plane_y - oy) / dy
+    when t > t_min
+        give t
+    give -1.0
+
+-- Dielectric Schlick Fresnel reflectance for glass/water/clearcoat (ior_ratio = n1/n2)
+pub op fresnel_dielectric(cos_theta: f64, ior: f64) -> f64
+    var r0: f64 = (1.0 - ior) / (1.0 + ior)
+    r0 = r0 * r0
+    bind x: f64 = math3d.saturate(1.0 - cos_theta)
+    bind x2: f64 = x * x
+    give r0 + (1.0 - r0) * (x2 * x2 * x)
+
+-- Computes exact specular reflection direction into out_r (vec3)
+pub op reflect_dir_into(out_r: i64, dx: f64, dy: f64, dz: f64, nx: f64, ny: f64, nz: f64) -> ()
+    bind d2: f64 = 2.0 * (dx * nx + dy * ny + dz * nz)
+    rt_store_f64(out_r, 0, dx - d2 * nx)
+    rt_store_f64(out_r, 1, dy - d2 * ny)
+    rt_store_f64(out_r, 2, dz - d2 * nz)
+
+-- ── Signed Distance Field (SDF) Sculpting Primitives (Organic Smooth Geometry) ─
+
+-- Polynomial smooth-minimum (Inigo Quilez) for blending organic shapes seamlessly!
+pub op sdf_smin(a: f64, b: f64, k: f64) -> f64
+    when k <= 0.00001
+        give math3d.min_f64(a, b)
+    bind h: f64 = math3d.clamp_f64(0.5 + 0.5 * (b - a) / k, 0.0, 1.0)
+    give math3d.lerp(b, a, h) - k * h * (1.0 - h)
+
+pub op sdf_sphere(px: f64, py: f64, pz: f64, r: f64) -> f64
+    give math3d.v3_len(px, py, pz) - r
+
+pub op sdf_round_box(px: f64, py: f64, pz: f64, bx: f64, by: f64, bz: f64, radius: f64) -> f64
+    bind qx: f64 = math3d.abs_f64(px) - bx
+    bind qy: f64 = math3d.abs_f64(py) - by
+    bind qz: f64 = math3d.abs_f64(pz) - bz
+    bind ox: f64 = math3d.max_f64(qx, 0.0)
+    bind oy: f64 = math3d.max_f64(qy, 0.0)
+    bind oz: f64 = math3d.max_f64(qz, 0.0)
+    bind outside: f64 = math3d.v3_len(ox, oy, oz)
+    bind inside: f64 = math3d.min_f64(math3d.max_f64(qx, math3d.max_f64(qy, qz)), 0.0)
+    give outside + inside - radius
+
+-- Capsule SDF connecting segment A->B (great for anatomically smooth limbs, frames & forks!)
+pub op sdf_capsule(a_vec: i64, b_vec: i64, px: f64, py: f64, pz: f64, r: f64) -> f64
+    bind ax: f64 = rt_load_f64(a_vec, 0)
+    bind ay: f64 = rt_load_f64(a_vec, 1)
+    bind az: f64 = rt_load_f64(a_vec, 2)
+    bind pax: f64 = px - ax
+    bind pay: f64 = py - ay
+    bind paz: f64 = pz - az
+    bind bax: f64 = rt_load_f64(b_vec, 0) - ax
+    bind bay: f64 = rt_load_f64(b_vec, 1) - ay
+    bind baz: f64 = rt_load_f64(b_vec, 2) - az
+    bind ba2: f64 = bax * bax + bay * bay + baz * baz
+    var h: f64 = 0.0
+    when ba2 > 0.00001
+        h = math3d.saturate((pax * bax + pay * bay + paz * baz) / ba2)
+    give math3d.v3_len(pax - bax * h, pay - bay * h, paz - baz * h) - r
+
+-- Torus SDF aligned to YZ wheel plane (smooth sculpted rubber tires & rims!)
+pub op sdf_wheel_torus(px: f64, py: f64, pz: f64, major_r: f64, minor_r: f64) -> f64
+    bind qx: f64 = math3d.sqrt_f64(py * py + pz * pz) - major_r
+    give math3d.sqrt_f64(qx * qx + px * px) - minor_r
