@@ -1,0 +1,716 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no, viewport-fit=cover">
+<title>Verdant Relic — Oath of the Falls</title>
+<style>
+  * { box-sizing: border-box; margin: 0; padding: 0; -webkit-tap-highlight-color: transparent; user-select: none; }
+  html, body { width: 100%; height: 100%; overflow: hidden; background: #0d0d0f; font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Arial, sans-serif; color: #f4f4f5; }
+  #view { position: fixed; inset: 0; width: 100%; height: 100%; display: block; image-rendering: auto; background: #14181d; }
+
+  /* Minimal monochrome HUD */
+  .hud-top { position: fixed; top: 10px; left: 12px; right: 12px; display: flex; justify-content: space-between; align-items: flex-start; gap: 10px; pointer-events: none; z-index: 10; }
+  .bars { background: rgba(14,14,16,0.68); backdrop-filter: blur(8px); border: 1px solid rgba(255,255,255,0.14); border-radius: 10px; padding: 8px 10px; min-width: 176px; }
+  .bar-row { display: flex; align-items: center; gap: 6px; margin-bottom: 4px; font-size: 10px; letter-spacing: 0.04em; color: #d4d4d8; }
+  .bar-row:last-child { margin-bottom: 0; }
+  .bar-track { flex: 1; height: 6px; background: rgba(255,255,255,0.12); border-radius: 99px; overflow: hidden; }
+  .bar-fill { height: 100%; transition: width 0.16s ease; }
+  .fill-hp { background: #e4e4e7; }
+  .fill-st { background: #a1a1aa; }
+  .fill-hu { background: #71717a; }
+  .stats-box { background: rgba(14,14,16,0.68); backdrop-filter: blur(8px); border: 1px solid rgba(255,255,255,0.14); border-radius: 10px; padding: 7px 12px; font-size: 11px; text-align: right; line-height: 1.45; }
+  .stats-title { font-weight: 600; color: #fff; font-size: 12px; }
+  .stats-sub { color: #d4d4d8; font-size: 10px; }
+
+  .crosshair { position: fixed; left: 50%; top: 50%; width: 14px; height: 14px; transform: translate(-50%,-50%); pointer-events: none; z-index: 8; }
+  .crosshair::before, .crosshair::after { content: ""; position: absolute; background: rgba(255,255,255,0.85); }
+  .crosshair::before { left: 6px; top: 0; width: 2px; height: 14px; }
+  .crosshair::after { top: 6px; left: 0; width: 14px; height: 2px; }
+
+  .toast { position: fixed; top: 76px; left: 50%; transform: translateX(-50%); background: rgba(14,14,16,0.80); border: 1px solid rgba(255,255,255,0.18); color: #fff; padding: 6px 14px; border-radius: 999px; font-size: 11px; white-space: nowrap; max-width: 90vw; overflow: hidden; text-overflow: ellipsis; pointer-events: none; z-index: 12; transition: opacity 0.25s ease; }
+  .target-hud { position: fixed; top: 108px; left: 50%; transform: translateX(-50%); background: rgba(14,14,16,0.72); border: 1px solid rgba(255,255,255,0.16); padding: 4px 12px; border-radius: 8px; font-size: 11px; pointer-events: none; z-index: 11; display: none; }
+
+  /* Quick menu strip */
+  .quick-bar { position: fixed; bottom: 10px; left: 50%; transform: translateX(-50%); display: flex; gap: 6px; flex-wrap: nowrap; z-index: 15; }
+  .qbtn { background: rgba(14,14,16,0.72); border: 1px solid rgba(255,255,255,0.18); color: #f4f4f5; padding: 6px 10px; border-radius: 8px; font-size: 10px; font-weight: 500; cursor: pointer; backdrop-filter: blur(8px); }
+  .qbtn:active { background: #ffffff; color: #111111; }
+
+  /* Horizontal Phone Touch Controls */
+  .pad-left { position: fixed; left: 14px; bottom: 48px; display: grid; grid-template-columns: repeat(3, 44px); grid-template-rows: repeat(3, 44px); gap: 5px; z-index: 15; }
+  .pad-right { position: fixed; right: 14px; bottom: 48px; display: grid; grid-template-columns: repeat(2, 66px); grid-template-rows: repeat(3, 44px); gap: 6px; z-index: 15; }
+  .tbtn { background: rgba(14,14,16,0.56); border: 1px solid rgba(255,255,255,0.22); color: #fff; border-radius: 10px; font-size: 12px; font-weight: 600; display: flex; align-items: center; justify-content: center; backdrop-filter: blur(6px); touch-action: none; }
+  .tbtn:active, .tbtn.active { background: rgba(255,255,255,0.88); color: #111; }
+  .tbtn-empty { visibility: hidden; }
+  .tbtn-sm { font-size: 10px; letter-spacing: 0.04em; }
+
+  /* Overlay Menus */
+  .modal-wrap { position: fixed; inset: 0; background: rgba(10,10,12,0.72); backdrop-filter: blur(8px); display: none; align-items: center; justify-content: center; z-index: 30; padding: 14px; }
+  .modal-wrap.open { display: flex; }
+  .modal { width: 100%; max-width: 560px; max-height: 90vh; overflow-y: auto; background: #141416; border: 1px solid #2e2e32; border-radius: 14px; padding: 18px 20px; }
+  .modal-head { display: flex; justify-content: space-between; align-items: center; margin-bottom: 12px; border-bottom: 1px solid #27272a; padding-bottom: 8px; }
+  .modal-head h2 { font-size: 15px; font-weight: 600; letter-spacing: -0.01em; }
+  .modal-close { background: #27272a; border: 1px solid #3f3f46; color: #fff; padding: 4px 10px; border-radius: 7px; font-size: 11px; cursor: pointer; }
+  .menu-grid { display: grid; grid-template-columns: repeat(2, 1fr); gap: 8px; }
+  .mitem { background: #1c1c1f; border: 1px solid #2e2e32; color: #f4f4f5; padding: 10px 12px; border-radius: 9px; text-align: left; cursor: pointer; transition: border-color 0.15s ease; }
+  .mitem:active, .mitem:hover { border-color: #fff; background: #252529; }
+  .mitem strong { display: block; font-size: 12px; margin-bottom: 2px; }
+  .mitem span { font-size: 10px; color: #a1a1aa; }
+  .modal-note { font-size: 11px; color: #a1a1aa; margin-bottom: 10px; line-height: 1.45; }
+
+  @media (max-height: 440px) {
+    .pad-left { bottom: 38px; grid-template-columns: repeat(3, 38px); grid-template-rows: repeat(3, 38px); }
+    .pad-right { bottom: 38px; grid-template-columns: repeat(2, 58px); grid-template-rows: repeat(3, 38px); }
+  }
+</style>
+</head>
+<body>
+<canvas id="view" width="320" height="180"></canvas>
+<div class="crosshair"></div>
+
+<div class="hud-top">
+  <div class="bars">
+    <div class="bar-row"><span style="width:24px">HP</span><div class="bar-track"><div class="bar-fill fill-hp" id="b-hp" style="width:100%"></div></div><span id="t-hp">100</span></div>
+    <div class="bar-row"><span style="width:24px">ST</span><div class="bar-track"><div class="bar-fill fill-st" id="b-st" style="width:100%"></div></div><span id="t-st">100</span></div>
+    <div class="bar-row"><span style="width:24px">FD</span><div class="bar-track"><div class="bar-fill fill-hu" id="b-hu" style="width:95%"></div></div><span id="t-hu">95%</span></div>
+  </div>
+  <div class="stats-box">
+    <div class="stats-title" id="t-zone">Verdant Falls Valley</div>
+    <div class="stats-sub" id="t-meta">Lv.1 · 30g · Heads:0 · F-Rank</div>
+    <div class="stats-sub" id="t-blade">Rusty Shortsword +0 · ATK 32</div>
+  </div>
+</div>
+
+<div class="toast" id="toast">Speak to Mira, explore Verdant Falls, or open Map.</div>
+<div class="target-hud" id="target-hud"></div>
+
+<div class="pad-left">
+  <button class="tbtn tbtn-sm" data-act="turnL">&#9664;</button>
+  <button class="tbtn" data-hold="w">W</button>
+  <button class="tbtn tbtn-sm" data-act="turnR">&#9654;</button>
+  <button class="tbtn" data-hold="a">A</button>
+  <button class="tbtn" data-hold="s">S</button>
+  <button class="tbtn" data-hold="d">D</button>
+  <div class="tbtn-empty"></div>
+  <div class="tbtn-empty"></div>
+  <div class="tbtn-empty"></div>
+</div>
+
+<div class="pad-right">
+  <button class="tbtn tbtn-sm" data-act="slash">SLASH</button>
+  <button class="tbtn tbtn-sm" data-act="cleave">CLEAVE</button>
+  <button class="tbtn tbtn-sm" data-act="parry">PARRY</button>
+  <button class="tbtn tbtn-sm" data-act="dodge">DODGE</button>
+  <button class="tbtn tbtn-sm" data-act="jump">JUMP</button>
+  <button class="tbtn tbtn-sm" data-act="flask">FLASK</button>
+</div>
+
+<div class="quick-bar">
+  <button class="qbtn" data-menu="guild">Guild</button>
+  <button class="qbtn" data-menu="inn">Inn</button>
+  <button class="qbtn" data-menu="smithy">Smithy</button>
+  <button class="qbtn" data-menu="map">Map</button>
+  <button class="qbtn" data-menu="mira">Mira</button>
+  <button class="qbtn" data-act="save">Save</button>
+  <button class="qbtn" data-act="load">Load</button>
+</div>
+
+<div class="modal-wrap" id="modal-wrap">
+  <div class="modal">
+    <div class="modal-head">
+      <h2 id="modal-title">Menu</h2>
+      <button class="modal-close" id="modal-close">Close</button>
+    </div>
+    <p class="modal-note" id="modal-note"></p>
+    <div class="menu-grid" id="modal-grid"></div>
+  </div>
+</div>
+
+<script>
+(function(){
+  "use strict";
+  const canvas = document.getElementById('view');
+  const ctx = canvas.getContext('2d', { alpha: false });
+  const W = canvas.width, H = canvas.height;
+  const img = ctx.createImageData(W, H);
+  const px32 = img.data;
+
+  const ZONES = [
+    { name: 'Verdant Falls Valley', hw: 17, minz: -3, maxz: 20.5, indoor: false, ceil: 6, wall: [140,130,108], mortar: [70,66,58], floor: [88,122,58], moss: 0.4 },
+    { name: 'Sunspire Guild Square', hw: 13, minz: -3, maxz: 20.8, indoor: false, ceil: 5.6, wall: [214,202,180], mortar: [132,122,104], floor: [196,186,166], moss: 0 },
+    { name: 'Timberhearth Inn', hw: 8.2, minz: -1.2, maxz: 12.8, indoor: true, ceil: 4.4, wall: [168,114,68], mortar: [78,48,28], floor: [138,92,56], moss: 0 },
+    { name: 'Ironwood Smithy & Yard', hw: 9.2, minz: -1.2, maxz: 13.8, indoor: false, ceil: 5.4, wall: [126,118,110], mortar: [62,56,52], floor: [108,102,94], moss: 0 },
+    { name: 'Dungeon F1: Sunken Vestibule', hw: 8.2, minz: -1.2, maxz: 20.8, indoor: true, ceil: 5.6, wall: [118,126,120], mortar: [44,50,46], floor: [92,100,96], moss: 0.55 },
+    { name: 'Dungeon F2: Pillared Nave', hw: 8.8, minz: -1.2, maxz: 21.8, indoor: true, ceil: 6.8, wall: [116,108,124], mortar: [42,36,48], floor: [86,82,94], moss: 0.25 },
+    { name: 'Dungeon F3: Wyvern Sanctum', hw: 10.2, minz: -1.2, maxz: 22.8, indoor: true, ceil: 7.4, wall: [78,102,96], mortar: [28,38,36], floor: [58,72,68], moss: 0.35 }
+  ];
+
+  const WEAPONS = [
+    { name: 'Rusty Shortsword', dmg: 12, cost: 0, col: [172,154,140] },
+    { name: 'Iron Broadsword', dmg: 20, cost: 80, col: [208,216,224] },
+    { name: 'Verdant Edge', dmg: 32, cost: 180, col: [88,224,156] },
+    { name: 'Sunsteel Katana', dmg: 46, cost: 340, col: [248,216,118] },
+    { name: 'Rune Greatsword', dmg: 64, cost: 560, col: [118,204,254] },
+    { name: 'Relic Fang', dmg: 88, cost: 880, col: [156,255,228] }
+  ];
+
+  const MOBS_DEF = {
+    1: { name: 'Moss Goblin', hp: 45, atk: 9, xp: 35, bounty: 25, rep: 15, h: 1.65, r: 0.58, spd: 2.3, col: [66,138,56] },
+    2: { name: 'Crag Wolf', hp: 70, atk: 14, xp: 55, bounty: 40, rep: 25, h: 1.05, r: 0.62, spd: 3.1, col: [112,102,92] },
+    3: { name: 'Ruin Skeleton', hp: 110, atk: 20, xp: 85, bounty: 60, rep: 40, h: 1.75, r: 0.55, spd: 2.4, col: [220,212,194] },
+    4: { name: 'Stone Golem', hp: 190, atk: 30, xp: 150, bounty: 110, rep: 75, h: 2.65, r: 0.95, spd: 1.7, col: [116,122,128] },
+    5: { name: 'Abyssal Wyvern', hp: 480, atk: 44, xp: 600, bounty: 500, rep: 350, h: 3.85, r: 1.65, spd: 2.6, col: [34,132,104] }
+  };
+
+  const RANKS = ['F-Rank', 'E-Rank', 'D-Rank', 'C-Rank', 'B-Rank', 'A-Rank', 'S-Rank'];
+  const CHAPTERS = [
+    '',
+    'Ch.1: Speak to Mira at Verdant Falls',
+    'Ch.2: Hunt monsters & submit 2 heads at Guild',
+    'Ch.3: Clear Dungeon F1-F2',
+    'Ch.4: Slay Abyssal Wyvern on F3',
+    'Epilogue: Relic Sovereign (Free Roam)'
+  ];
+
+  function initialMobs(){
+    return [
+      { t:1, z:0, x:-6.2, pz:13.5, hp:45, max:45, cd:1.4, tele:0 },
+      { t:1, z:0, x:6.8, pz:14.0, hp:45, max:45, cd:1.6, tele:0 },
+      { t:2, z:0, x:3.8, pz:15.5, hp:70, max:70, cd:1.2, tele:0 },
+      { t:1, z:4, x:-3.5, pz:10.0, hp:45, max:45, cd:1.5, tele:0 },
+      { t:2, z:4, x:3.5, pz:12.0, hp:70, max:70, cd:1.3, tele:0 },
+      { t:3, z:4, x:0, pz:17.5, hp:110, max:110, cd:1.4, tele:0 },
+      { t:3, z:5, x:-4.0, pz:10.5, hp:110, max:110, cd:1.3, tele:0 },
+      { t:3, z:5, x:4.0, pz:12.0, hp:110, max:110, cd:1.3, tele:0 },
+      { t:4, z:5, x:0, pz:18.0, hp:190, max:190, cd:1.8, tele:0 },
+      { t:4, z:6, x:-4.5, pz:13.0, hp:190, max:190, cd:1.8, tele:0 },
+      { t:4, z:6, x:4.5, pz:13.0, hp:190, max:190, cd:1.8, tele:0 },
+      { t:5, z:6, x:0, pz:19.5, hp:480, max:480, cd:1.7, tele:0 }
+    ];
+  }
+
+  let S = {
+    zone: 0, px: 0, py: 1.6, pz: 0, vy: 0, yaw: 0, onGround: true,
+    hp: 100, maxHp: 100, stam: 100, maxStam: 100, hunger: 95,
+    lv: 1, xp: 0, xpNext: 100, str: 10, agi: 10, def: 5,
+    gold: 30, rep: 0, rank: 0, wellFed: 0, kills: 0,
+    wTier: 0, wUpg: 0, wMask: 1, flasks: 2, trainCount: 0,
+    heads: { 1:0, 2:0, 3:0, 4:0, 5:0 }, headsSubmitted: 0,
+    chapter: 1, dungeonKey: false, bossDead: false, oath: 0,
+    parry: 0, dashCd: 0, atkAnim: 0, time: 0, alive: true,
+    mobs: initialMobs()
+  };
+
+  function toast(msg){
+    const el = document.getElementById('toast');
+    el.textContent = msg;
+    el.style.opacity = '1';
+  }
+  function totalHeads(){ return S.heads[1]+S.heads[2]+S.heads[3]+S.heads[4]+S.heads[5]; }
+  function atkPower(){
+    const b = WEAPONS[S.wTier].dmg + S.wUpg * 7 + S.str * 2;
+    return S.wellFed > 0 ? Math.floor(b * 1.2) : b;
+  }
+  function upgCost(){ return 35 + S.wUpg * 30 + S.wTier * 20; }
+  function rankFromRep(r){
+    if(r>=1000)return 6; if(r>=600)return 5; if(r>=380)return 4;
+    if(r>=220)return 3; if(r>=120)return 2; if(r>=45)return 1; return 0;
+  }
+
+  function pillarsFor(z){
+    if(z===1) return [[-7,4,0.62],[7,4,0.62],[-7,11,0.62],[7,11,0.62]];
+    if(z===2) return [[-4.5,5,0.45],[4.5,5,0.45]];
+    if(z===4) return [[-5,4.5,0.65],[5,4.5,0.65],[-5,9.5,0.65],[5,9.5,0.65],[-5,14.5,0.65],[5,14.5,0.65]];
+    if(z===5) return [[-5.4,4.5,0.8],[5.4,4.5,0.8],[-5.4,10,0.8],[5.4,10,0.8],[-5.4,15.5,0.8],[5.4,15.5,0.8]];
+    if(z===6) return [[-6.8,6,0.78],[6.8,6,0.78],[-6.8,13,0.78],[6.8,13,0.78]];
+    return [];
+  }
+
+  function blocked(z, x, pz){
+    const Z = ZONES[z];
+    if(x < -Z.hw || x > Z.hw || pz < Z.minz || pz > Z.maxz) return true;
+    if(z===0 && pz>17.5 && Math.abs(x)>6.5) return true;
+    if(z===1 && (x*x + (pz-8)*(pz-8)) < 1.85*1.85) return true;
+    for(const [px,zz,r] of pillarsFor(z)){
+      const dx=x-px, dz=pz-zz;
+      if(dx*dx+dz*dz < (r+0.42)*(r+0.42)) return true;
+    }
+    return false;
+  }
+
+  function movePlayer(fwd, str){
+    const sy = Math.sin(S.yaw), cy = Math.cos(S.yaw);
+    const dx = fwd*sy + str*cy;
+    const dz = fwd*cy - str*sy;
+    if(!blocked(S.zone, S.px+dx, S.pz)) S.px += dx;
+    if(!blocked(S.zone, S.px, S.pz+dz)) S.pz += dz;
+  }
+
+  function enterZone(z, x, pz){
+    S.zone = z; S.px = x; S.pz = pz; S.py = 1.6; S.vy = 0; S.yaw = 0; S.onGround = true;
+    toast('Entered ' + ZONES[z].name);
+    closeModal();
+  }
+
+  function awardXp(amt){
+    S.xp += amt;
+    while(S.xp >= S.xpNext){
+      S.xp -= S.xpNext;
+      S.lv++; S.xpNext = S.lv * 100;
+      S.maxHp += 20; S.maxStam += 10; S.str += 3; S.agi += 2; S.def += 2;
+      S.hp = S.maxHp; S.stam = S.maxStam;
+      toast('LEVEL UP! Reached Level ' + S.lv + ' — stats boosted & restored.');
+    }
+  }
+
+  function attack(kind){
+    if(!S.alive) return;
+    const cost = kind===2 ? 24 : 10;
+    const range = kind===2 ? 4.8 : 4.0;
+    const minDot = kind===2 ? 0.22 : 0.45;
+    if(S.stam < cost){ toast('Low stamina! Wait or eat Inn food.'); return; }
+    S.stam -= cost; S.atkAnim = 0.28;
+    const fx = Math.sin(S.yaw), fz = Math.cos(S.yaw);
+    let best = null, bestD = 999;
+    for(const m of S.mobs){
+      if(m.z !== S.zone || m.hp <= 0) continue;
+      const dx = m.x - S.px, dz = m.pz - S.pz;
+      const d = Math.hypot(dx, dz);
+      if(d <= range && (d < 0.6 || (dx*fx + dz*fz)/d >= minDot)){
+        if(d < bestD){ bestD = d; best = m; }
+      }
+    }
+    if(!best){ toast('Swung — aim closer to hit a monster.'); return; }
+    const def = MOBS_DEF[best.t];
+    let dmg = Math.floor(atkPower() * (kind===2 ? 1.7 : 1.0));
+    if(S.hunger < 20) dmg = Math.floor(dmg * 0.7);
+    const crit = Math.random() * 100 < Math.min(45, 8 + S.agi);
+    if(crit) dmg = Math.floor(dmg * 1.6);
+    best.hp -= dmg;
+    const kx = best.x + fx * 0.45, kz = best.pz + fz * 0.45;
+    if(!blocked(S.zone, kx, kz)){ best.x = kx; best.pz = kz; }
+    if(best.hp <= 0){
+      best.hp = 0; S.kills++; S.heads[best.t]++;
+      if(best.t === 5){ S.bossDead = true; S.chapter = 5; toast('VICTORY! Abyssal Wyvern slain — head collected (+600 XP)!'); }
+      else toast('Defeated ' + def.name + '! Collected HEAD (+' + def.xp + ' XP). Submit at Guild!');
+      awardXp(def.xp);
+    } else {
+      toast((crit?'CRITICAL ':'Hit ') + def.name + ' for ' + dmg + ' DMG!');
+    }
+  }
+
+  function submitHeads(){
+    const c = totalHeads();
+    if(c <= 0){ toast('No monster heads in bag. Hunt monsters first!'); return; }
+    let gold = 0, rep = 0;
+    for(let t=1;t<=5;t++){ gold += S.heads[t]*MOBS_DEF[t].bounty; rep += S.heads[t]*MOBS_DEF[t].rep; S.heads[t]=0; }
+    S.gold += gold; S.rep += rep; S.headsSubmitted += c;
+    if(S.chapter <= 2 && S.headsSubmitted >= 2){ S.dungeonKey = true; S.chapter = 3; }
+    const oldR = S.rank; S.rank = rankFromRep(S.rep);
+    toast((S.rank>oldR ? 'PROMOTED to '+RANKS[S.rank]+'! ' : '') + 'Submitted ' + c + ' head(s) for ' + gold + 'g.');
+    openMenu('guild');
+  }
+
+  function saveGame(){
+    try { localStorage.setItem('verdant_relic_save', JSON.stringify(S)); toast('Saved offline progress.'); }
+    catch(e){ toast('Save failed.'); }
+  }
+  function loadGame(){
+    try {
+      const raw = localStorage.getItem('verdant_relic_save');
+      if(!raw){ toast('No offline save found.'); return; }
+      S = JSON.parse(raw); toast('Loaded Lv.'+S.lv+' hero ('+S.gold+'g).');
+    } catch(e){ toast('Save file unreadable.'); }
+  }
+
+  /* ---- Controls ---- */
+  const keys = {};
+  window.addEventListener('keydown', e => {
+    const k = e.key.toLowerCase(); keys[k] = true;
+    if(k==='j') attack(1);
+    else if(k==='k') attack(2);
+    else if(k==='l') doDodge();
+    else if(k==='p') doParry();
+    else if(k==='u') doJump();
+    else if(k==='f') doFlask();
+    else if(k==='g') openMenu('guild');
+    else if(k==='i') openMenu('inn');
+    else if(k==='t') openMenu('smithy');
+    else if(k==='m') openMenu('map');
+    else if(k==='v') saveGame();
+    else if(k==='o') loadGame();
+    else if(k==='escape') closeModal();
+  });
+  window.addEventListener('keyup', e => { keys[e.key.toLowerCase()] = false; });
+
+  function doDodge(){
+    if(S.dashCd > 0 || S.stam < 18) return;
+    S.stam -= 18; S.dashCd = 0.7; S.parry = 0.65; movePlayer(2.1, 0); toast('Dodge roll!');
+  }
+  function doParry(){
+    if(S.stam < 12) return;
+    S.stam -= 12; S.parry = 0.85; toast('Parry guard active!');
+  }
+  function doJump(){
+    if(S.onGround && S.stam >= 10){ S.vy = 5.4; S.onGround = false; S.stam -= 10; }
+  }
+  function doFlask(){
+    if(S.flasks<=0 || S.hp>=S.maxHp){ toast('Cannot use flask right now.'); return; }
+    S.flasks--; S.hp = Math.min(S.maxHp, S.hp + 55); toast('Verdant Herb Flask: +55 HP.');
+  }
+
+  document.querySelectorAll('[data-hold]').forEach(btn => {
+    const k = btn.dataset.hold;
+    const on = ev => { ev.preventDefault(); keys[k]=true; btn.classList.add('active'); };
+    const off = ev => { ev.preventDefault(); keys[k]=false; btn.classList.remove('active'); };
+    btn.addEventListener('pointerdown', on);
+    btn.addEventListener('pointerup', off);
+    btn.addEventListener('pointercancel', off);
+    btn.addEventListener('pointerleave', off);
+  });
+  document.querySelectorAll('[data-act]').forEach(btn => {
+    btn.addEventListener('pointerdown', ev => {
+      ev.preventDefault();
+      const a = btn.dataset.act;
+      if(a==='turnL') S.yaw -= 0.28;
+      else if(a==='turnR') S.yaw += 0.28;
+      else if(a==='slash') attack(1);
+      else if(a==='cleave') attack(2);
+      else if(a==='parry') doParry();
+      else if(a==='dodge') doDodge();
+      else if(a==='jump') doJump();
+      else if(a==='flask') doFlask();
+      else if(a==='save') saveGame();
+      else if(a==='load') loadGame();
+    });
+  });
+  document.querySelectorAll('[data-menu]').forEach(b => b.addEventListener('click', () => openMenu(b.dataset.menu)));
+  document.getElementById('modal-close').addEventListener('click', closeModal);
+
+  function addItem(grid, title, sub, fn){
+    const b = document.createElement('button'); b.className='mitem';
+    b.innerHTML = '<strong>'+title+'</strong><span>'+sub+'</span>';
+    b.addEventListener('click', fn); grid.appendChild(b);
+  }
+  function closeModal(){ document.getElementById('modal-wrap').classList.remove('open'); }
+  function openMenu(kind){
+    const wrap = document.getElementById('modal-wrap');
+    const title = document.getElementById('modal-title');
+    const note = document.getElementById('modal-note');
+    const grid = document.getElementById('modal-grid');
+    grid.innerHTML = '';
+    if(kind==='guild'){
+      title.textContent = "Adventurers' Guild — " + RANKS[S.rank];
+      note.textContent = 'Collected heads: Goblin '+S.heads[1]+', Wolf '+S.heads[2]+', Skeleton '+S.heads[3]+', Golem '+S.heads[4]+', Wyvern '+S.heads[5]+' | Gold: '+S.gold+'g | '+CHAPTERS[S.chapter];
+      addItem(grid, 'Submit All Monster Heads', 'Exact gold bounties & rank reputation', submitHeads);
+      addItem(grid, 'Buy Dungeon Key (50g)', S.dungeonKey?'Already unlocked':'Early access to Dungeon F1-F3', () => {
+        if(S.dungeonKey){ toast('Dungeon Key already owned.'); return; }
+        if(S.gold<50){ toast('Need 50g.'); return; }
+        S.gold-=50; S.dungeonKey=true; if(S.chapter<3)S.chapter=3; toast('Dungeon Key unlocked!'); openMenu('guild');
+      });
+    } else if(kind==='inn'){
+      title.textContent = 'Timberhearth Inn';
+      note.textContent = 'Gold: '+S.gold+'g | HP: '+S.hp+'/'+S.maxHp+' | Hunger: '+S.hunger+'% | Well-Fed restores HP & stamina over time.';
+      addItem(grid, 'Waterfall Tea (10g)', '+25 HP, +20% Hunger', () => buyFood(10,25,20,12,false));
+      addItem(grid, 'Herb Broth (20g)', '+45 HP, +40% Hunger', () => buyFood(20,45,40,22,false));
+      addItem(grid, 'Roasted Boar (35g)', '+75 HP, +65% Hunger', () => buyFood(35,75,65,36,false));
+      addItem(grid, 'Feast + Soft Bed (60g)', 'Full HP/Stamina/Hunger + long buff', () => buyFood(60,999,100,60,true));
+      addItem(grid, 'Verdant Herb Flask (25g)', 'Carry +1 emergency heal (+55 HP)', () => {
+        if(S.gold<25){ toast('Need 25g.'); return; }
+        S.gold-=25; S.flasks++; toast('Bought Herb Flask (+1).'); openMenu('inn');
+      });
+    } else if(kind==='smithy'){
+      title.textContent = 'Ironwood Smithy & Training Yard';
+      note.textContent = 'Gold: '+S.gold+'g | Equipped: '+WEAPONS[S.wTier].name+' +'+S.wUpg+' | STR:'+S.str+' AGI:'+S.agi+' DEF:'+S.def;
+      const uc = upgCost();
+      addItem(grid, 'Upgrade Sword (+'+(S.wUpg+1)+')', S.wUpg>=5?'Max +5 reached':'Cost '+uc+'g (+7 base DMG)', () => {
+        if(S.wUpg>=5){ toast('Already max +5!'); return; }
+        if(S.gold<uc){ toast('Need '+uc+'g.'); return; }
+        S.gold-=uc; S.wUpg++; toast('Sword upgraded to +'+S.wUpg+'!'); openMenu('smithy');
+      });
+      const tc = 15 + S.trainCount*5;
+      addItem(grid, 'Train Strength ('+tc+'g)', '+3 STR, +25 XP', () => train(tc,'str'));
+      addItem(grid, 'Train Agility ('+tc+'g)', '+3 AGI (crit chance), +25 XP', () => train(tc,'agi'));
+      addItem(grid, 'Train Defense ('+tc+'g)', '+3 DEF (mitigation), +25 XP', () => train(tc,'def'));
+      addItem(grid, 'Free Dummy Drill', '20 Stamina -> +20 XP', () => {
+        if(S.stam<20){ toast('Need 20 stamina.'); return; }
+        S.stam-=20; S.trainCount++; awardXp(20); toast('Practiced on sparring dummy (+20 XP).'); openMenu('smithy');
+      });
+      for(let i=1;i<=5;i++){
+        const owned = (S.wMask & (1<<i))!==0;
+        addItem(grid, WEAPONS[i].name + (owned?' (Equip)':' ('+WEAPONS[i].cost+'g)'), 'Base DMG '+WEAPONS[i].dmg, () => {
+          if(owned){ S.wTier=i; S.wUpg=0; toast('Equipped '+WEAPONS[i].name); openMenu('smithy'); return; }
+          if(S.gold<WEAPONS[i].cost){ toast('Need '+WEAPONS[i].cost+'g.'); return; }
+          S.gold-=WEAPONS[i].cost; S.wMask|=(1<<i); S.wTier=i; S.wUpg=0; toast('Forged '+WEAPONS[i].name+'!'); openMenu('smithy');
+        });
+      }
+    } else if(kind==='map'){
+      title.textContent = 'World Travel (Free Will)';
+      note.textContent = CHAPTERS[S.chapter] + ' | Travel freely between valley, town, inn, smithy, and dungeons.';
+      addItem(grid, 'Verdant Falls Valley', 'Waterfall, Mira & Relic', () => enterZone(0,0,0));
+      addItem(grid, 'Sunspire Guild Square', 'Fountain & Guild Hall', () => enterZone(1,0,0));
+      addItem(grid, 'Timberhearth Inn', 'Meals & Rest', () => enterZone(2,0,1.5));
+      addItem(grid, 'Ironwood Smithy & Yard', 'Swords & Training', () => enterZone(3,0,1.5));
+      addItem(grid, 'Dungeon F1: Vestibule', S.dungeonKey?'Unlocked':'Submit 2 heads or buy key', () => S.dungeonKey?enterZone(4,0,1.5):toast('Submit 2 heads at Guild or buy Key (50g).'));
+      addItem(grid, 'Dungeon F2: Pillared Nave', S.dungeonKey?'Unlocked':'Requires Key', () => S.dungeonKey?enterZone(5,0,1.5):toast('Dungeon sealed.'));
+      addItem(grid, 'Dungeon F3: Wyvern Sanctum', S.dungeonKey?'Boss Arena':'Requires Key', () => S.dungeonKey?enterZone(6,0,8.5):toast('Dungeon sealed.'));
+      addItem(grid, 'Respawn Monsters Here', 'Free hunting & grinding', () => {
+        const fresh = initialMobs();
+        S.mobs = S.mobs.map((m,i)=> m.z===S.zone ? (m.t===5 && S.bossDead ? m : fresh[i]) : m);
+        toast('Monsters respawned in '+ZONES[S.zone].name+'.'); closeModal();
+      });
+    } else if(kind==='mira'){
+      title.textContent = 'Mira — Companion Explorer';
+      note.textContent = '"The emerald relic woke beneath the falls. Choose your oath — the valley and guild are yours to shape."';
+      addItem(grid, 'Oath of the Protector', '+3 DEF blessing', () => setOath(1,'def',3));
+      addItem(grid, 'Oath of the Guild Hunter', '+25g starting bounty', () => setOath(2,'gold',25));
+      addItem(grid, 'Oath of the Relic Scholar', '+3 AGI blessing', () => setOath(3,'agi',3));
+    }
+    wrap.classList.add('open');
+  }
+
+  function buyFood(cost, hp, hu, wf, rest){
+    if(S.gold<cost){ toast('Need '+cost+'g.'); return; }
+    S.gold-=cost; S.hp=Math.min(S.maxHp,S.hp+hp); S.stam=S.maxStam; S.hunger=Math.min(100,S.hunger+hu); S.wellFed+=wf;
+    toast(rest?'Rested deeply at Timberhearth Inn!':'Meal enjoyed (-'+cost+'g). Well-Fed!');
+    openMenu('inn');
+  }
+  function train(cost, stat){
+    if(S.gold<cost){ toast('Need '+cost+'g.'); return; }
+    S.gold-=cost; S.trainCount++; S[stat]+=3; awardXp(25);
+    toast('Trained '+stat.toUpperCase()+' +3 (+25 XP)!'); openMenu('smithy');
+  }
+  function setOath(id, stat, val){
+    if(S.oath===0){ S.oath=id; S[stat]+=val; }
+    if(S.chapter===1) S.chapter=2;
+    toast('Oath sworn! ' + CHAPTERS[S.chapter]); closeModal();
+  }
+
+  /* ---- Fast 3D Software Renderer (matching pure CXW engine!) ---- */
+  function clamp(v,a,b){ return v<a?a:(v>b?b:v); }
+  function mixC(c1,c2,t){ const k=clamp(t,0,1),i=1-k; return [c1[0]*i+c2[0]*k,c1[1]*i+c2[1]*k,c1[2]*i+c2[2]*k]; }
+  function raySph(rx,ry,rz,dx,dy,dz,r){ const b=rx*dx+ry*dy+rz*dz,c=rx*rx+ry*ry+rz*rz-r*r,d=b*b-c; if(d<0)return 999; const t=-b-Math.sqrt(d); return t>0.05?t:999; }
+  function rayCyl(rx,oy,rz,dx,dy,dz,y1,r){ const a=dx*dx+dz*dz; if(a<1e-5)return 999; const b=2*(rx*dx+rz*dz),c=rx*rx+rz*rz-r*r,d=b*b-4*a*c; if(d<0)return 999; const t=(-b-Math.sqrt(d))/(2*a); if(t>0.05){ const hy=oy+dy*t; if(hy>=0&&hy<=y1)return t; } return 999; }
+  function brick(u,v,bc,mc,moss){
+    const row = Math.floor(v*2); let su = u*1.2 + (row&1?0.5:0);
+    const fu = su-Math.floor(su), fv = v*2-row;
+    if(fu<0.05||fu>0.95||fv<0.07||fv>0.93) return mc;
+    const n = 0.86 + 0.16*Math.sin(Math.floor(su)*12.9+row*78.2)*0.5;
+    let r=bc[0]*n, g=bc[1]*n, b=bc[2]*n;
+    if(moss>0){ const m=Math.max(0,Math.sin(u*2.4+v*1.9)*moss*0.5); r=r*(1-m)+54*m; g=g*(1-m)+112*m; b=b*(1-m)+52*m; }
+    return [r,g,b];
+  }
+  function sky(dx,dy,dz,t){
+    const h=clamp(dy,0,1); let c=mixC([172,228,248],[34,174,232],Math.sqrt(h));
+    if(dy>0.06){
+      const cn = 0.5+0.5*Math.sin((dx/(dy+0.2))*3.2+t*0.18)*Math.cos((dz/(dy+0.2))*2.4);
+      if(cn>0.58) c=mixC(c,[252,253,250],(cn-0.58)*2.0);
+    }
+    return c;
+  }
+
+  function renderFrame(){
+    const Z = ZONES[S.zone], t = S.time;
+    const cy = Math.cos(S.yaw), sy = Math.sin(S.yaw);
+    const pils = pillarsFor(S.zone);
+    const swCol = WEAPONS[S.wTier].col;
+    const swing = S.atkAnim > 0 ? (S.atkAnim / 0.28) * 0.42 : 0;
+    const activeMobs = S.mobs.filter(m => m.z === S.zone && m.hp > 0);
+
+    for(let y=0;y<H;y++){
+      const syScr = 1 - (y/(H-1))*2;
+      for(let x=0;x<W;x++){
+        const sxScr = (x/(W-1))*2 - 1;
+        // Tapered sword viewmodel
+        const bx = sxScr - (0.64 - swing), by = syScr + 0.64;
+        const rxS = bx*0.85 + by*0.52, ryS = by*0.85 - bx*0.52;
+        let col = null;
+        if(ryS > -0.26 && ryS < 0.60){
+          if(ryS >= -0.05 && ryS < 0 && Math.abs(rxS) < 0.11) col = [218,182,86];
+          else if(ryS < -0.05 && Math.abs(rxS) < 0.032) col = [102,62,34];
+          else if(ryS >= 0 && Math.abs(rxS) < 0.044*clamp((0.62-ryS)/0.24,0,1)){
+            const f = rxS>0.008 ? 1.15 : 0.84;
+            col = [swCol[0]*f,swCol[1]*f,swCol[2]*f];
+          }
+        }
+        if(!col){
+          const vx = sxScr * 0.72 * 1.777 * 0.58, vy = syScr * 0.72 * 0.58, vz = 1;
+          const rdx = vx*cy + vz*sy, rdz = vz*cy - vx*sy;
+          const rl = Math.hypot(rdx, vy, rdz);
+          const dx = rdx/rl, dy = vy/rl, dz = rdz/rl;
+          let bt = 999;
+          col = Z.indoor ? [18,22,26] : sky(dx,dy,dz,t);
+
+          if(S.zone === 0){
+            if(dy < -0.002){
+              const tg = -S.py/dy;
+              if(tg>0.05 && tg<bt){
+                bt=tg; const hx=S.px+dx*tg, hz=S.pz+dz*tg;
+                const db=Math.abs(hx)-3.6-Math.sin(hz*0.25)*1.6;
+                if(hz>2.0 && hz<18.8 && db<2.4){
+                  let wc=mixC([36,128,138],[102,162,132],clamp((db+0.6)/3,0,1));
+                  wc=mixC(wc,sky(dx,Math.abs(dy)+0.05,dz,t),0.34);
+                  if(hz>14 && Math.abs(hx+0.5)<4.2) wc=mixC(wc,[238,250,254],clamp((hz-14)/3.6,0,1)*0.8);
+                  const rd=Math.hypot(hx-0.15,hz-6.0);
+                  if(rd<3.2) wc=mixC(wc,[54,255,188],(1-rd/3.2)*(1-rd/3.2)*0.65);
+                  col=wc;
+                } else col=mixC([86,122,58],[144,134,102],0.3+0.3*Math.sin(hx*0.6)*Math.cos(hz*0.6));
+              }
+            }
+            if(dz>0.08){
+              const tc=(18-Math.abs(dx)*3.2-S.pz)/dz;
+              if(tc>0.1&&tc<bt){
+                const hx=S.px+dx*tc, hy=S.py+dy*tc;
+                const ridge=5.8+Math.sin(hx*0.38)*1.4;
+                if(hy>=0&&hy<=ridge){
+                  bt=tc;
+                  if(Math.abs(hx+0.5)<2.6 && hy<ridge-0.7){
+                    const st=0.5+0.5*Math.sin(hx*9+hy*1.5+t*6);
+                    col=mixC([178,224,238],[252,255,255],0.55+0.4*st);
+                    if(hy<2.2) col=mixC(col,[255,255,255],(2.2-hy)/2.2*0.7);
+                  } else {
+                    col=hy>ridge-1.2?[66,136,54]:[138,126,104];
+                  }
+                }
+              }
+            }
+            // Lush tree crowns
+            const tr1=raySph(S.px+9,S.py-5.5,S.pz-14.5,dx,dy,dz,3.6); if(tr1<bt){bt=tr1;col=[56,122,52];}
+            const tr2=raySph(S.px-9.2,S.py-5.7,S.pz-14,dx,dy,dz,3.8); if(tr2<bt){bt=tr2;col=[62,128,56];}
+            // Mira & Explorer companion
+            const ml=rayCyl(S.px+1.05,S.py,S.pz-5.0,dx,dy,dz,1.48,0.23);
+            if(ml<bt){bt=ml; const hy=S.py+dy*ml; col=hy<0.46?[94,48,30]:(hy<0.92?[92,106,56]:[176,40,46]);}
+            const mh=raySph(S.px+1.05,S.py-1.66,S.pz-5.0,dx,dy,dz,0.20); if(mh<bt){bt=mh;col=[132,72,42];}
+            const el=rayCyl(S.px-0.95,S.py,S.pz-5.4,dx,dy,dz,1.65,0.26);
+            if(el<bt){bt=el; const hy=S.py+dy*el; col=hy<0.42?[96,62,38]:(hy<0.96?[176,158,118]:[74,98,56]);}
+            const eh=rayCyl(S.px-0.95,S.py,S.pz-5.4,dx,dy,dz,1.88,0.30); if(eh<bt&&S.py+dy*eh>=1.68){bt=eh;col=[154,130,88];}
+            // Emerald relic orb
+            const oy=1.15+Math.sin(t*2.4)*0.1;
+            const orb=raySph(S.px-0.15,S.py-oy,S.pz-6.0,dx,dy,dz,0.26); if(orb<bt){bt=orb;col=[186,255,232];}
+          } else {
+            if(dy<-0.002){ const tf=-S.py/dy; if(tf>0.05&&tf<bt){bt=tf; col=brick((S.px+dx*tf)*0.5,(S.pz+dz*tf)*0.5,Z.floor,Z.mortar,Z.moss*0.5);} }
+            if(Z.indoor&&dy>0.002){ const tc=(Z.ceil-S.py)/dy; if(tc>0.05&&tc<bt){bt=tc; col=[Z.wall[0]*0.48,Z.wall[1]*0.48,Z.wall[2]*0.48];} }
+            if(Math.abs(dx)>0.002){ const wx=dx>0?Z.hw:-Z.hw, tw=(wx-S.px)/dx; if(tw>0.05&&tw<bt){const hy=S.py+dy*tw; if(hy>=0&&(Z.indoor||hy<=Z.ceil)){bt=tw; col=brick((S.pz+dz*tw)*0.38,hy*0.42,Z.wall,Z.mortar,Z.moss);}} }
+            if(Math.abs(dz)>0.002){
+              const wz=dz>0?Z.maxz:Z.minz, tb=(wz-S.pz)/dz;
+              if(tb>0.05&&tb<bt){
+                const hx=S.px+dx*tb, hy=S.py+dy*tb;
+                if(hy>=0&&(Z.indoor||hy<=Z.ceil)){
+                  bt=tb;
+                  if(S.zone===2&&dz>0&&Math.abs(hx)<1.8&&hy<2.2) col=mixC([228,78,24],[255,228,118],0.5+0.4*Math.sin(t*8+hx*3));
+                  else if(S.zone>=4&&dz>0&&Math.abs(hx)<1.8&&hy<3.5) col=mixC([24,68,58],[68,248,188],0.65);
+                  else col=brick(hx*0.38,hy*0.42,Z.wall,Z.mortar,Z.moss);
+                }
+              }
+            }
+            for(const [px,zz,r] of pils){
+              const tp=rayCyl(S.px-px,S.py,S.pz-zz,dx,dy,dz,Z.ceil,r);
+              if(tp<bt){bt=tp; const hy=S.py+dy*tp; col=(S.zone>=4&&hy>2.2&&hy<2.8)?[255,192,74]:brick((S.px+dx*tp)*0.8,hy*0.6,Z.wall,Z.mortar,Z.moss*0.6);}
+            }
+            if(S.zone===1){
+              const fnt=rayCyl(S.px,S.py,S.pz-8,dx,dy,dz,1.05,1.45); if(fnt<bt){bt=fnt;col=[218,212,200];}
+              const fw=raySph(S.px,S.py-1.55,S.pz-8,dx,dy,dz,0.48); if(fw<bt){bt=fw;col=[122,218,248];}
+            }
+            if(Z.indoor&&bt<900){ const a=clamp(1/(1+bt*0.045),0.42,1); col=[col[0]*a,col[1]*a,col[2]*a]; }
+          }
+
+          // Active monsters
+          let mt=18;
+          for(const m of activeMobs){
+            const md=MOBS_DEF[m.t];
+            const tm=rayCyl(S.px-m.x,S.py,S.pz-m.pz,dx,dy,dz,md.h,md.r);
+            if(tm<mt && tm<bt){
+              const hx=S.px+dx*tm, hy=S.py+dy*tm;
+              const u=(hx-m.x)/md.r, v=hy/md.h, au=Math.abs(u);
+              let inside = (au<0.32&&v>0.68&&v<0.94)||(au<0.46&&v>0.28&&v<=0.68)||(au>0.10&&au<0.34&&v<=0.32);
+              if(m.t===5 && au>=0.28 && au<0.98 && v>0.4 && v<0.94) inside=true;
+              if(inside){
+                mt=tm;
+                if(v>0.76&&v<0.84&&au>0.07&&au<0.20) col=m.t===5?[142,255,208]:[255,224,86];
+                else if(m.t===5&&v>0.42&&v<0.58&&au<0.14) col=[88,255,202];
+                else col = m.tele?mixC(md.col,[240,64,48],0.5):md.col;
+              }
+            }
+          }
+        }
+        const i=(y*W+x)*4;
+        px32[i]=col[0]; px32[i+1]=col[1]; px32[i+2]=col[2]; px32[i+3]=255;
+      }
+    }
+    ctx.putImageData(img, 0, 0);
+  }
+
+  function updateHud(){
+    document.getElementById('b-hp').style.width = (S.hp/S.maxHp*100)+'%';
+    document.getElementById('b-st').style.width = (S.stam/S.maxStam*100)+'%';
+    document.getElementById('b-hu').style.width = S.hunger+'%';
+    document.getElementById('t-hp').textContent = Math.ceil(S.hp);
+    document.getElementById('t-st').textContent = Math.ceil(S.stam);
+    document.getElementById('t-hu').textContent = Math.ceil(S.hunger)+'%';
+    document.getElementById('t-zone').textContent = ZONES[S.zone].name;
+    document.getElementById('t-meta').textContent = 'Lv.'+S.lv+' · '+S.gold+'g · Heads:'+totalHeads()+' · '+RANKS[S.rank];
+    document.getElementById('t-blade').textContent = WEAPONS[S.wTier].name+' +'+S.wUpg+' · ATK '+atkPower();
+
+    let near=null, nd=999;
+    for(const m of S.mobs){ if(m.z===S.zone&&m.hp>0){ const d=Math.hypot(m.x-S.px,m.pz-S.pz); if(d<nd){nd=d;near=m;} } }
+    const th = document.getElementById('target-hud');
+    if(near && nd<12){
+      th.style.display='block';
+      th.textContent = MOBS_DEF[near.t].name+' HP '+near.hp+'/'+near.max+' ('+nd.toFixed(1)+'m)'+(near.tele?'  [WINDUP! PARRY!]':'');
+    } else th.style.display='none';
+  }
+
+  let last = performance.now();
+  function loop(now){
+    const dt = Math.min(0.05, (now-last)/1000); last = now; S.time += dt;
+    if(S.alive){
+      const sp = 4.6 * dt;
+      if(keys['w']) movePlayer(sp,0);
+      if(keys['s']) movePlayer(-sp,0);
+      if(keys['a']) movePlayer(0,-sp*0.85);
+      if(keys['d']) movePlayer(0,sp*0.85);
+      if(keys['q']) S.yaw -= 1.9*dt;
+      if(keys['e']) S.yaw += 1.9*dt;
+      if(!S.onGround){
+        S.vy -= 14*dt; S.py += S.vy*dt;
+        if(S.py<=1.6){ S.py=1.6; S.vy=0; S.onGround=true; }
+      }
+      if(S.dashCd>0) S.dashCd-=dt;
+      if(S.parry>0) S.parry-=dt;
+      if(S.atkAnim>0) S.atkAnim-=dt;
+      if(S.wellFed>0){ S.wellFed-=dt; S.hp=Math.min(S.maxHp,S.hp+1.8*dt); }
+      S.stam = Math.min(S.maxStam, S.stam + (S.wellFed>0?22:14)*dt);
+
+      for(const m of S.mobs){
+        if(m.z!==S.zone||m.hp<=0) continue;
+        const md=MOBS_DEF[m.t];
+        const dx=S.px-m.x, dz=S.pz-m.pz, d=Math.hypot(dx,dz);
+        if(d<11 && d>2.1){
+          const nx=m.x+dx/d*md.spd*dt, nz=m.pz+dz/d*md.spd*dt;
+          if(!blocked(S.zone,nx,nz)){m.x=nx;m.pz=nz;}
+          m.tele=0;
+        } else if(d<=2.35){
+          m.cd-=dt;
+          if(m.cd<0.65 && m.cd>0) m.tele=1;
+          else if(m.cd<=0){
+            m.tele=0; m.cd=1.7;
+            if(S.parry>0){ toast('PERFECT PARRY! 0 DMG taken.'); }
+            else {
+              const dmg = Math.max(3, md.atk - Math.floor(S.def/2));
+              S.hp = Math.max(0, S.hp-dmg);
+              toast(md.name+' struck you for '+dmg+' DMG!');
+              if(S.hp<=0){ S.alive=false; toast('Defeated! Opening Timberhearth Inn to recover...'); setTimeout(()=>{S.alive=true;S.hp=S.maxHp;S.stam=S.maxStam;enterZone(2,0,1.5);},1600); }
+            }
+          }
+        }
+      }
+    }
+    renderFrame();
+    updateHud();
+    requestAnimationFrame(loop);
+  }
+  requestAnimationFrame(loop);
+})();
+</script>
+</body>
+</html>

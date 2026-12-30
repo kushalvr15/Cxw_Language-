@@ -1,0 +1,201 @@
+-- Pure CXW Static Site Generator for Verdant Relic: Oath of the Falls (Cortinex Web Studio).
+-- Reads website templates via raw Linux syscalls, performs deterministic placeholder substitution
+-- using CXW's own constants & byte buffer logic, and emits the production website into dist/.
+-- Zero libc, zero Python, zero Node.js, zero external runtime.
+unit website.gen_site
+
+pub const GAME_TITLE: text = "Verdant Relic: Oath of the Falls"
+pub const GAME_VERSION: text = "v0.1.0"
+pub const STUDIO_NAME: text = "Cortinex Web Studio"
+pub const STUDIO_TAGLINE: text = "Digital Architecture & AI Engineering Studio"
+pub const STUDIO_URL: text = "https://www.cortinex-webstudio.com/"
+pub const STUDIO_EMAIL: text = "cortinexwebstudio@gmail.com"
+pub const STUDIO_PHONE: text = "+91 6361 725 397"
+pub const STUDIO_LOCATION: text = "Bengaluru, India & Global Edge"
+pub const GITHUB_URL: text = "https://github.com/kushalvr15/Cxw_Language-/tree/game/verdant-relic/games/verdant_relic"
+
+op cstr_new(s: text) -> i64
+    bind buf: i64 = rt_heap_alloc(256)
+    bind n: i64 = rt_buf_append_cstr(buf, 0, s)
+    rt_store_u8(buf, n, 0)
+    give buf
+
+op read_file_all(path: text) -> i64
+    -- Returns header [0]=ptr, [1]=len (or 0 if failed)
+    bind pbuf: i64 = cstr_new(path)
+    bind fd: i64 = rt_open_read(pbuf)
+    rt_heap_free(pbuf)
+    when fd < 0
+        give 0
+    bind buf_cap: i64 = 262144
+    bind data: i64 = rt_heap_alloc(buf_cap)
+    var total: i64 = 0
+    loop while total < (buf_cap - 1)
+        bind chunk: i64 = rt_read(fd, data + total, buf_cap - 1 - total)
+        when chunk <= 0
+            stop
+        total += chunk
+    rt_close(fd)
+    rt_store_u8(data, total, 0)
+    bind hdr: i64 = rt_heap_alloc(16)
+    rt_store_i64(hdr, 0, data)
+    rt_store_i64(hdr, 1, total)
+    give hdr
+
+op write_file_all(path: text, data: i64, len: i64) -> bool
+    bind pbuf: i64 = cstr_new(path)
+    bind fd: i64 = rt_open_write(pbuf)
+    rt_heap_free(pbuf)
+    when fd < 0
+        give false
+    bind wr: i64 = rt_write_fd(fd, data, len)
+    rt_close(fd)
+    give wr == len
+
+op file_size_kb(path: text) -> i64
+    bind pbuf: i64 = cstr_new(path)
+    bind fd: i64 = rt_open_read(pbuf)
+    rt_heap_free(pbuf)
+    when fd < 0
+        give 0
+    bind tmp: i64 = rt_heap_alloc(65536)
+    var total: i64 = 0
+    loop while true
+        bind got: i64 = rt_read(fd, tmp, 65536)
+        when got <= 0
+            stop
+        total += got
+    rt_close(fd)
+    rt_heap_free(tmp)
+    give (total + 1023) / 1024
+
+op key_matches_at(buf: i64, len: i64, pos: i64, key: i64, key_len: i64) -> bool
+    when (pos + key_len) > len
+        give false
+    var i: i64 = 0
+    loop while i < key_len
+        when rt_load_u8(buf, pos + i) != rt_load_u8(key, i)
+            give false
+        i += 1
+    give true
+
+-- Replace every occurrence of `key_text` in input (src, src_len) with `val_text` into fresh buffer
+op replace_token(src: i64, src_len: i64, key_text: text, val_text: text) -> i64
+    bind key: i64 = cstr_new(key_text)
+    bind key_len: i64 = rt_strlen(key)
+    bind out: i64 = rt_heap_alloc(src_len + 16384)
+    var i: i64 = 0
+    var o: i64 = 0
+    loop while i < src_len
+        when key_matches_at(src, src_len, i, key, key_len)
+            o = rt_buf_append_cstr(out, o, val_text)
+            i += key_len
+        else
+            o = rt_buf_append_byte(out, o, rt_load_u8(src, i))
+            i += 1
+    rt_store_u8(out, o, 0)
+    rt_heap_free(key)
+    bind hdr: i64 = rt_heap_alloc(16)
+    rt_store_i64(hdr, 0, out)
+    rt_store_i64(hdr, 1, o)
+    give hdr
+
+op replace_token_i64(src: i64, src_len: i64, key_text: text, val: i64) -> i64
+    bind key: i64 = cstr_new(key_text)
+    bind key_len: i64 = rt_strlen(key)
+    bind out: i64 = rt_heap_alloc(src_len + 16384)
+    var i: i64 = 0
+    var o: i64 = 0
+    loop while i < src_len
+        when key_matches_at(src, src_len, i, key, key_len)
+            o = rt_buf_append_i64(out, o, val)
+            i += key_len
+        else
+            o = rt_buf_append_byte(out, o, rt_load_u8(src, i))
+            i += 1
+    rt_store_u8(out, o, 0)
+    rt_heap_free(key)
+    bind hdr: i64 = rt_heap_alloc(16)
+    rt_store_i64(hdr, 0, out)
+    rt_store_i64(hdr, 1, o)
+    give hdr
+
+op apply_str(hdr: i64, key_text: text, val_text: text) -> i64
+    bind next: i64 = replace_token(rt_load_i64(hdr, 0), rt_load_i64(hdr, 1), key_text, val_text)
+    rt_heap_free(rt_load_i64(hdr, 0))
+    rt_heap_free(hdr)
+    give next
+
+op apply_i64(hdr: i64, key_text: text, val: i64) -> i64
+    bind next: i64 = replace_token_i64(rt_load_i64(hdr, 0), rt_load_i64(hdr, 1), key_text, val)
+    rt_heap_free(rt_load_i64(hdr, 0))
+    rt_heap_free(hdr)
+    give next
+
+op copy_file(src_path: text, dst_path: text) -> bool
+    bind p_src: i64 = cstr_new(src_path)
+    bind in_fd: i64 = rt_open_read(p_src)
+    rt_heap_free(p_src)
+    when in_fd < 0
+        give false
+    bind p_dst: i64 = cstr_new(dst_path)
+    bind out_fd: i64 = rt_open_write(p_dst)
+    rt_heap_free(p_dst)
+    when out_fd < 0
+        rt_close(in_fd)
+        give false
+    bind buf: i64 = rt_heap_alloc(65536)
+    var ok: bool = true
+    loop while true
+        bind got: i64 = rt_read(in_fd, buf, 65536)
+        when got <= 0
+            stop
+        bind wr: i64 = rt_write_fd(out_fd, buf, got)
+        when wr != got
+            ok = false
+            stop
+    rt_heap_free(buf)
+    rt_close(in_fd)
+    rt_close(out_fd)
+    give ok
+
+op main() -> i32
+    println_text("=== CXW Static Site Generator: Verdant Relic (Cortinex Web Studio) ===")
+    bind apk_kb: i64 = file_size_kb("dist/downloads/VerdantRelic-v0.1.apk")
+    print_text("Detected APK size (KB): ")
+    println_i64(apk_kb)
+
+    var h: i64 = read_file_all("templates/index.html")
+    when h == 0
+        println_text("error: failed to read templates/index.html")
+        give 1
+
+    h = apply_str(h, "[[GAME_TITLE]]", GAME_TITLE)
+    h = apply_str(h, "[[GAME_VERSION]]", GAME_VERSION)
+    h = apply_str(h, "[[STUDIO_NAME]]", STUDIO_NAME)
+    h = apply_str(h, "[[STUDIO_TAGLINE]]", STUDIO_TAGLINE)
+    h = apply_str(h, "[[STUDIO_URL]]", STUDIO_URL)
+    h = apply_str(h, "[[STUDIO_EMAIL]]", STUDIO_EMAIL)
+    h = apply_str(h, "[[STUDIO_PHONE]]", STUDIO_PHONE)
+    h = apply_str(h, "[[STUDIO_LOCATION]]", STUDIO_LOCATION)
+    h = apply_str(h, "[[GITHUB_URL]]", GITHUB_URL)
+    h = apply_i64(h, "[[APK_SIZE_KB]]", apk_kb)
+
+    bind ok_html: bool = write_file_all("dist/index.html", rt_load_i64(h, 0), rt_load_i64(h, 1))
+    rt_heap_free(rt_load_i64(h, 0))
+    rt_heap_free(h)
+
+    bind ok_css: bool = copy_file("templates/style.css", "dist/style.css")
+    bind ok_game: bool = copy_file("templates/game.html", "dist/game.html")
+    bind ok_logo: bool = copy_file("../assets/verdant_relic_logo.jpg", "dist/assets/verdant_relic_logo.jpg")
+    bind ok_f1: bool = copy_file("../frames/01_verdant_falls.bmp", "dist/frames/01_verdant_falls.bmp")
+    bind ok_f2: bool = copy_file("../frames/02_guild_square.bmp", "dist/frames/02_guild_square.bmp")
+    bind ok_f3: bool = copy_file("../frames/03_timberhearth_inn.bmp", "dist/frames/03_timberhearth_inn.bmp")
+    bind ok_f4: bool = copy_file("../frames/04_dungeon_f1.bmp", "dist/frames/04_dungeon_f1.bmp")
+    bind ok_f5: bool = copy_file("../frames/05_dungeon_boss.bmp", "dist/frames/05_dungeon_boss.bmp")
+
+    when ok_html and ok_css and ok_game and ok_logo and ok_f1 and ok_f2 and ok_f3 and ok_f4 and ok_f5
+        println_text("OK: generated complete monochrome Vercel site in dist/ (100% pure CXW builder).")
+        give 0
+    println_text("error: one or more output files failed to write")
+    give 1
