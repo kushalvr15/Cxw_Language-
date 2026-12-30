@@ -313,6 +313,32 @@ pub fn check_types(resolved: &ResolvedProgram) -> TypeTable {
         current_self: None,
     };
 
+    // Register built-in safe CXW runtime intrinsic signatures.
+    for (name, params, ret) in [
+        ("print_i64", vec![("val".into(), Ty::Int(IntTy::I64), false)], Ty::Unit),
+        ("println_i64", vec![("val".into(), Ty::Int(IntTy::I64), false)], Ty::Unit),
+        ("print_text", vec![("msg".into(), Ty::Text, false)], Ty::Unit),
+        ("println_text", vec![("msg".into(), Ty::Text, false)], Ty::Unit),
+        ("println_bool", vec![("val".into(), Ty::Bool, false)], Ty::Unit),
+        ("active_leases", vec![], Ty::Int(IntTy::I64)),
+    ] {
+        if let Some(sym) = resolved.lookup_builtin(name) {
+            checker.fn_sigs.insert(
+                sym,
+                FnSig {
+                    sym,
+                    name: name.to_string(),
+                    generics: Vec::new(),
+                    params,
+                    ret,
+                    effects: Vec::new(),
+                    mode: OpMode::Sync,
+                    is_extern: false,
+                },
+            );
+        }
+    }
+
     // Pass 1: collect type definitions, aliases, and signatures.
     for module in &resolved.modules {
         checker.collect_module_defs(module.id);

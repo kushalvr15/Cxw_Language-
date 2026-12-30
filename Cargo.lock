@@ -10,14 +10,24 @@ dependencies = [
 ]
 
 [[package]]
+name = "cxw-backend"
+version = "0.1.0"
+dependencies = [
+ "cxw-diagnostics",
+ "cxw-ir",
+]
+
+[[package]]
 name = "cxw-cli"
 version = "0.1.0"
 dependencies = [
  "cxw-ast",
+ "cxw-backend",
  "cxw-diagnostics",
  "cxw-effects",
  "cxw-ir",
  "cxw-lexer",
+ "cxw-linker",
  "cxw-memory",
  "cxw-optimizer",
  "cxw-parser",
@@ -56,6 +66,22 @@ name = "cxw-lexer"
 version = "0.1.0"
 dependencies = [
  "cxw-diagnostics",
+]
+
+[[package]]
+name = "cxw-linker"
+version = "0.1.0"
+dependencies = [
+ "cxw-ast",
+ "cxw-backend",
+ "cxw-diagnostics",
+ "cxw-effects",
+ "cxw-ir",
+ "cxw-memory",
+ "cxw-optimizer",
+ "cxw-parser",
+ "cxw-resolver",
+ "cxw-types",
 ]
 
 [[package]]

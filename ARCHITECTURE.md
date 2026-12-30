@@ -43,8 +43,12 @@ DiagnosticBag (Human & JSON rendering)
 - `compiler/ir` (`cxw-ir`): typed three-address SSA-compatible IR, AST→IR lowering with explicit `ArenaEnter`/`ArenaAlloc`/`ArenaReset`, `LeaseAcquire`/`LeaseRelease`, `extern_call`, `drop`, GPU op definitions, debug `!loc`, validator (`E0701`–`E0704`), and byte-reproducible `.cxw.ir` serialization.
 - `compiler/optimizer` (`cxw-optimizer`): leaf function inlining, constant folding, block-local CSE, CFG simplification + dead block removal, iterated DCE, and register-allocation liveness intervals.
 
-## Planned Stages (Phases 4–8)
-- **Phase 4**: Native backend, linker, modular OS-abstracted runtime.
+### Phase 4 — Native Backend & Freestanding Runtime (Implemented — Option A)
+- `compiler/backend` (`cxw-backend`): zero-dependency x86-64 AT&T assembly emitter supporting `SysV64` (live) and `Win64` (`rcx/rdx/r8/r9` + 32B shadow space), target descriptor table covering all 6 planned platforms (`E0801` for unimplemented ARM64/macOS targets), RIP-relative string pooling, recursion, loops, arenas, and leases.
+- `compiler/linker` (`cxw-linker`): orchestrates host `as`, `ar`, and `ld` to produce `.s`, `.o`, `.a`, `.so`, and standalone static ELF64 executables (`-static -nostdlib`).
+- `runtime/`: modular freestanding x86-64 Linux syscall runtime (`core_entry.s`, `memory/arena.s`, `allocator/heap.s`, `filesystem/io.s`, `foreign/lease.s`) — zero libc, zero Rust runtime, zero Python.
+
+## Planned Stages (Phases 5–8)
 - **Phase 5**: Native standard library, concurrency runtime, `cxw.toml` package manager, `fmt`, `test`.
 - **Phase 6**: Universal foreign-library import, Level A/B/C interop & conversion (`converted/`), `cxw bind`, security/license checks (zero Python).
 - **Phase 7**: GPU abstraction, `vram_pool` (6144 MB default budget), graphics/ECS, tensors & AI primitives.

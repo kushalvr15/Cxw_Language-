@@ -293,6 +293,25 @@ impl Resolver {
             );
             self.builtins.insert(cap_name.to_string(), id);
         }
+        for rt_op in [
+            "print_i64",
+            "println_i64",
+            "print_text",
+            "println_text",
+            "println_bool",
+            "active_leases",
+        ] {
+            let id = self.alloc_symbol(
+                rt_op.to_string(),
+                SymbolKind::Op,
+                None,
+                true,
+                false,
+                None,
+                None,
+            );
+            self.builtins.insert(rt_op.to_string(), id);
+        }
     }
 
     fn record_ref(&mut self, span: Span, sym: SymbolId) {
@@ -1014,6 +1033,8 @@ impl Resolver {
                 if let Some(sym) = self.lookup_local(scopes, name) {
                     self.record_ref(expr.span, sym);
                 } else if let Some(&sym) = self.modules[mid.0 as usize].exports.get(name) {
+                    self.record_ref(expr.span, sym);
+                } else if let Some(&sym) = self.builtins.get(name) {
                     self.record_ref(expr.span, sym);
                 } else if self.modules[mid.0 as usize].imported_modules.contains_key(name) {
                     // Module qualifier; validated at Field access site.

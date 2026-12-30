@@ -19,3 +19,5 @@ cxw-effects = { path = "../../compiler/effects" }
 cxw-memory = { path = "../../compiler/memory" }
 cxw-ir = { path = "../../compiler/ir" }
 cxw-optimizer = { path = "../../compiler/optimizer" }
+cxw-backend = { path = "../../compiler/backend" }
+cxw-linker = { path = "../../compiler/linker" }

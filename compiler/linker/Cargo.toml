@@ -1,0 +1,19 @@
+[package]
+name = "cxw-linker"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+cxw-diagnostics = { path = "../diagnostics" }
+cxw-backend = { path = "../backend" }
+
+[dev-dependencies]
+cxw-ast = { path = "../ast" }
+cxw-parser = { path = "../parser" }
+cxw-resolver = { path = "../resolver" }
+cxw-types = { path = "../types" }
+cxw-effects = { path = "../effects" }
+cxw-memory = { path = "../memory" }
+cxw-ir = { path = "../ir" }
+cxw-optimizer = { path = "../optimizer" }

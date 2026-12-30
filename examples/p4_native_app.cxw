@@ -1,0 +1,27 @@
+unit p4.native
+
+op fib(n: i64) -> i64
+    when n <= 1
+        give n
+    give fib(n - 1) + fib(n - 2)
+
+op sum_to(limit: i64) -> i64
+    var total: i64 = 0
+    var i: i64 = 1
+    loop while i <= limit
+        total += i
+        i += 1
+    give total
+
+op main() -> i32
+    println_text("Hello from native CXW!")
+    bind f10: i64 = fib(10)
+    println_i64(f10)
+    bind s10: i64 = sum_to(10)
+    println_i64(s10)
+    arena scratch(4096)
+        bind buf = scratch.alloc(128)
+        println_bool(s10 == 55)
+    bind leases: i64 = active_leases()
+    println_i64(leases)
+    give 42

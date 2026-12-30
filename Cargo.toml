@@ -11,6 +11,8 @@ members = [
     "compiler/memory",
     "compiler/ir",
     "compiler/optimizer",
+    "compiler/backend",
+    "compiler/linker",
     "tools/cli",
 ]
 
