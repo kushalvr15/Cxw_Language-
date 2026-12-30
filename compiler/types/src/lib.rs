@@ -321,6 +321,22 @@ pub fn check_types(resolved: &ResolvedProgram) -> TypeTable {
         ("println_text", vec![("msg".into(), Ty::Text, false)], Ty::Unit),
         ("println_bool", vec![("val".into(), Ty::Bool, false)], Ty::Unit),
         ("active_leases", vec![], Ty::Int(IntTy::I64)),
+        ("rt_argc", vec![], Ty::Int(IntTy::I64)),
+        ("rt_argv", vec![("index".into(), Ty::Int(IntTy::I64), false)], Ty::Int(IntTy::I64)),
+        ("rt_open_read", vec![("path".into(), Ty::Int(IntTy::I64), false)], Ty::Int(IntTy::I64)),
+        ("rt_open_write", vec![("path".into(), Ty::Int(IntTy::I64), false)], Ty::Int(IntTy::I64)),
+        ("rt_read", vec![("fd".into(), Ty::Int(IntTy::I64), false), ("buf".into(), Ty::Int(IntTy::I64), false), ("len".into(), Ty::Int(IntTy::I64), false)], Ty::Int(IntTy::I64)),
+        ("rt_write_fd", vec![("fd".into(), Ty::Int(IntTy::I64), false), ("buf".into(), Ty::Int(IntTy::I64), false), ("len".into(), Ty::Int(IntTy::I64), false)], Ty::Int(IntTy::I64)),
+        ("rt_close", vec![("fd".into(), Ty::Int(IntTy::I64), false)], Ty::Int(IntTy::I64)),
+        ("rt_load_u8", vec![("ptr".into(), Ty::Int(IntTy::I64), false), ("idx".into(), Ty::Int(IntTy::I64), false)], Ty::Int(IntTy::I64)),
+        ("rt_store_u8", vec![("ptr".into(), Ty::Int(IntTy::I64), false), ("idx".into(), Ty::Int(IntTy::I64), false), ("val".into(), Ty::Int(IntTy::I64), false)], Ty::Unit),
+        ("rt_strlen", vec![("s".into(), Ty::Int(IntTy::I64), false)], Ty::Int(IntTy::I64)),
+        ("rt_streq", vec![("a".into(), Ty::Int(IntTy::I64), false), ("b".into(), Ty::Int(IntTy::I64), false)], Ty::Bool),
+        ("rt_buf_append_byte", vec![("buf".into(), Ty::Int(IntTy::I64), false), ("len".into(), Ty::Int(IntTy::I64), false), ("byte_val".into(), Ty::Int(IntTy::I64), false)], Ty::Int(IntTy::I64)),
+        ("rt_buf_append_cstr", vec![("buf".into(), Ty::Int(IntTy::I64), false), ("len".into(), Ty::Int(IntTy::I64), false), ("s".into(), Ty::Text, false)], Ty::Int(IntTy::I64)),
+        ("rt_buf_append_i64", vec![("buf".into(), Ty::Int(IntTy::I64), false), ("len".into(), Ty::Int(IntTy::I64), false), ("val".into(), Ty::Int(IntTy::I64), false)], Ty::Int(IntTy::I64)),
+        ("rt_heap_alloc", vec![("bytes".into(), Ty::Int(IntTy::I64), false)], Ty::Int(IntTy::I64)),
+        ("rt_heap_free", vec![("ptr".into(), Ty::Int(IntTy::I64), false)], Ty::Unit),
     ] {
         if let Some(sym) = resolved.lookup_builtin(name) {
             checker.fn_sigs.insert(

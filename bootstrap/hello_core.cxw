@@ -1,0 +1,7 @@
+-- Core-subset CXW program compiled directly by bootstrap/cxwc.cxw (Stage-1)
+unit examples.hello_core
+
+op main() -> i32
+    println_text("Hello from CXW compiled by cxwc.cxw (zero Python, zero libc, zero Rust runtime)!")
+    println_text("Computing 19 + 23 via cxwc-emitted x86-64 assembly...")
+    give 19 + 23

@@ -54,16 +54,19 @@ DiagnosticBag (Human & JSON rendering)
 - `tools/formatter` (`cxw-fmt`): canonical 4-space LF formatter with `--check` mode and verbatim triple-quote handling.
 - Native `cxw test` runner: discovers `pub op test_*() -> bool|i32`, generates a native CXW harness, compiles with the freestanding backend, executes, and reports exact pass/fail counts.
 
-### Phase 6 — Universal Interoperability & Library Conversion (Implemented)
+### Phase 6 — Universal Interoperability, Conversion-First & Automatic Bridge (Implemented)
 - `interop/c_abi` (`cxw-c-abi`): foreign language detector (hard-blocking Python with `E0901`), license & `#include` dependency inspector, explicit LP64/x86-64 type-mapping engine (size, alignment, lease requirements), C function/prototype parser, and honest Level A/B/C classifier.
+- `interop/bridge` (`cxw-bridge`): 15 structured conversion failure categories (`E0910`–`E0924`), 7 bridge mechanisms (`c_abi`, `native_dynamic_lib`, `wasm`, `os_ipc`, `shared_memory`, `rpc`, `runtime_adapter`), 11 non-Python language adapters, 13 unified type families, 8-field `BoundaryContract`, and `measure_ns_per_call`.
 - `tools/bindgen` (`cxw-bindgen`): allowlist-enforced (`cxw.toml [bindings]`, `E0903`) binding generator emitting verified `extern "c_abi"` / `lease shape` `.cxw` modules.
-- `tools/converter` (`cxw-converter`): automatic pipeline producing `converted/{source,modules,adapters,bindings,tests,metadata,compatibility_report.cxw}`, including real Level A C→CXW translation with automatic local `var` shadowing for mutated C parameters and differential parity verification against `gcc`.
+- `tools/converter` (`cxw-converter`): mandatory conversion-first pipeline with per-function partial conversion, dependency header replacement map, automatic Stage Two bridging on failure (never silent), `metadata/failures.txt`, 16+ field `compatibility_report.cxw`, and `report.json`.
+- `tools/package_manager` & `tools/cli`: `[dependency_status]` tracking (`fully_converted`, `partially_converted`, `bridged`, `blocked`) plus `cxw bridge` and `cxw report` commands (17 total CLI commands).
 
 ### Phase 7 — GPU, Graphics & AI Foundations (Implemented)
 - `runtime/gpu` (`cxw-gpu`): dynamic driver discovery (CUDA, Vulkan, ROCm, Metal, explicit `CpuFallback`), configurable `VramPool` (default **6144 MB** software budget with 256B alignment, best-fit reuse, coalescing, fragmentation telemetry, double-free & OOM checks), H2D/D2H buffer staging, dense `Tensor` / `matmul` / `relu`, cosine RAG vector search, reverse-mode autodiff `Tape` (SGD training verified), and deterministic `EcsWorld`.
 - `std/gpu`, `std/graphics`, `std/ai`: native `.cxw` modules compiled directly to standalone static ELF64 executables.
 - Physical GPU kernel execution remains honestly marked `BLOCKED` in this CPU-only VM.
 
-### Phase 8 — Bootstrap & Self-Hosting Foundation (`IN PROGRESS`)
-- `bootstrap/`: core compiler modules written natively in CXW (`lexer.cxw`, `ir_ops.cxw`, `codegen_x86.cxw`, `pkg_policy.cxw`, `driver.cxw`), verified via `bootstrap/stage0_to_stage1.sh` (identical `.cxw.ir` SHA-256 + standalone static ELF64 execution) and `bootstrap/stage0_to_stage1.ps1`.
-- **Full Stage-2 self-hosting is explicitly NOT yet claimed complete**; remaining prerequisites (file I/O syscalls, `argc`/`argv`, growable heap collections, SSE2 float codegen, full compiler port) are documented in `docs/bootstrap.md`.
+### Phase 8 — Bootstrap & Core-Subset Self-Hosting (`IN PROGRESS`)
+- `runtime/core_entry.s` & `runtime/filesystem/io.s`: freestanding Linux x86-64 syscalls for `argc`/`argv`, `openat`/`read`/`write`/`close`, byte load/store, C-string length/equality, and buffer append helpers.
+- `bootstrap/`: core compiler subset (`lexer.cxw`, `ir_ops.cxw`, `codegen_x86.cxw`, `pkg_policy.cxw`, `driver.cxw`) verified by `stage0_to_stage1.sh` (deterministic `.cxw.ir` SHA-256 `f84e8ada...`), plus `bootstrap/cxwc.cxw` (21 KB static ELF64 compiler written 100% in CXW) verified by `verify_self_host.sh` compiling `hello_core.cxw` and dynamic test inputs to runnable x86-64 ELF64 executables.
+- **Full `Stage-2 == Stage-3` self-hosting is explicitly NOT yet claimed complete**; remaining prerequisites (growable heap collections, register allocation, SSE2 float codegen, full grammar port) are documented in `docs/bootstrap.md`.

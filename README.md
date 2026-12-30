@@ -8,34 +8,38 @@ CXW is an independent, strongly typed, indentation-aware, general-purpose and AI
 - **Rust 2021 is bootstrap-only**: used exclusively to build the initial compiler infrastructure with zero external crates in Phases 1–3. Generated CXW applications will never require a Rust, Python, Node.js, or JVM runtime.
 - **Honest status tracking**: components are only marked implemented or verified once backed by real code and passing tests.
 
-## Current Status — Phase 7 Complete (GPU, Graphics & AI Foundations)
+## Current Status — v0.8.0-phase8 (Conversion-First Bridge & Core-Subset Self-Hosting Verified)
 
 | Component | Crate / Path | Status |
 | --- | --- | --- |
-| Formal Specs (Lang, Grammar, Memory, IR, Compiler, Runtime, Interop, Security, GPU) | `docs/*.md` | VERIFIED |
+| Formal Specs (Lang, Grammar, Memory, IR, Compiler, Runtime, Interop, Security, GPU, Bootstrap) | `docs/*.md` | VERIFIED |
 | Compiler Pipeline (Phases 1–4) | `compiler/*` | VERIFIED (Linux x86-64) / ASM-TESTED (Win64) |
-| Freestanding Modular Linux Runtime | `runtime/*` | VERIFIED (zero libc / zero Rust runtime) |
+| Freestanding Modular Linux Runtime (incl. `argv`, file I/O, byte/buffer ops, `mmap` heap) | `runtime/*` | VERIFIED (zero libc / zero Rust runtime) |
 | Native CXW Standard Library (11 modules) | `std/*` | VERIFIED (pure `.cxw`; OS socket/thread syscalls deferred) |
-| Project Manager, `cxw.toml`, SHA-256 & Formatter | `tools/package_manager`, `tools/formatter` | VERIFIED |
-| Foreign Discovery, Type Mapper, Bindgen & Converter (Level A/B/C, zero Python) | `interop/c_abi`, `tools/bindgen`, `tools/converter` | VERIFIED |
+| Project Manager, `cxw.toml` (`[dependency_status]`), SHA-256 & Formatter | `tools/package_manager`, `tools/formatter` | VERIFIED |
+| Conversion-First & Automatic Language Bridge (`E0910`–`E0924`, 7 strategies, 11 adapters, partial conversion, zero Python) | `interop/c_abi`, `interop/bridge`, `tools/bindgen`, `tools/converter` | VERIFIED |
 | GPU Abstraction, `vram_pool` (6144 MB), AI Autodiff/RAG & ECS | `runtime/gpu` | VERIFIED (CPU execution) / `BLOCKED` (physical GPU hardware absent in VM) |
-| CLI (all 15 commands active) | `tools/cli` | VERIFIED |
-| Phase 8 (Bootstrap Self-Hosting) | `bootstrap/*`, `docs/bootstrap.md` | IN PROGRESS (Stage-0→Stage-1 subset verified; full Stage-2 self-hosting NOT yet achieved) |
+| CLI (17 commands active, incl. `bridge` & `report`) | `tools/cli` | VERIFIED |
+| Phase 8 (Bootstrap Self-Hosting) | `bootstrap/cxwc.cxw`, `bootstrap/*.cxw`, `docs/bootstrap.md` | IN PROGRESS (core-subset `Stage-0 → cxwc_stage1 → ELF64` verified; full `Stage-2 == Stage-3` NOT yet achieved) |
+
+**Workspace Tests**: `58 passed, 0 failed, 0 warnings` (zero Python, zero external Rust crates).
 
 ## Build & Test
 
 ### Linux / macOS
 ```bash
-cargo build
-cargo test
+cargo build --release
+cargo test --workspace
 ./bootstrap/stage0_to_stage1.sh
+./bootstrap/verify_self_host.sh
 ```
 
 ### Windows PowerShell
 ```powershell
-cargo build
-cargo test
+cargo build --release
+cargo test --workspace
 .\bootstrap\stage0_to_stage1.ps1
+.\bootstrap\verify_self_host.ps1
 ```
 
-> **Platform Verification Note**: Windows 11 x86-64 (PowerShell) is the primary design target. Current live CI/development verification executes on `x86_64-unknown-linux-gnu`; Windows native execution and hardware GPU execution will be verified once tested on those targets.
+> **Platform Verification Note**: Windows 11 x86-64 (PowerShell) is the primary design target. Current live CI/development verification executes on `x86_64-unknown-linux-gnu`; Windows native execution, physical GPU execution, and full `Stage-2 == Stage-3` self-hosting will be marked verified only once executed on those targets.

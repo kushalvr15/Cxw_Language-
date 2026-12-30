@@ -16,6 +16,7 @@ members = [
     "tools/package_manager",
     "tools/formatter",
     "interop/c_abi",
+    "interop/bridge",
     "tools/bindgen",
     "tools/converter",
     "runtime/gpu",

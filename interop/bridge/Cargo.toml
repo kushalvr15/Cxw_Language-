@@ -1,0 +1,10 @@
+[package]
+name = "cxw-bridge"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+cxw-c-abi = { path = "../c_abi" }
+cxw-bindgen = { path = "../../tools/bindgen" }
+cxw-fmt = { path = "../../tools/formatter" }

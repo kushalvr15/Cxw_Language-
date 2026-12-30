@@ -24,6 +24,7 @@ pub struct Manifest {
     pub emit: String,
     pub vram_pool_mb: u64,
     pub dependencies: BTreeMap<String, String>,
+    pub dependency_status: BTreeMap<String, String>,
     pub bindings: BTreeMap<String, String>,
     pub permissions: BTreeMap<String, bool>,
 }
@@ -40,6 +41,7 @@ impl Manifest {
             emit: "exe".into(),
             vram_pool_mb: DEFAULT_VRAM_POOL_MB,
             dependencies: BTreeMap::new(),
+            dependency_status: BTreeMap::new(),
             bindings: BTreeMap::new(),
             permissions: BTreeMap::new(),
         }
@@ -62,6 +64,7 @@ impl Manifest {
             emit: "exe".into(),
             vram_pool_mb: DEFAULT_VRAM_POOL_MB,
             dependencies: BTreeMap::new(),
+            dependency_status: BTreeMap::new(),
             bindings: BTreeMap::new(),
             permissions: BTreeMap::new(),
         };
@@ -118,6 +121,20 @@ impl Manifest {
                 "dependencies" => {
                     m.dependencies.insert(key.to_string(), unquote(val, line_no)?);
                 }
+                "dependency_status" => {
+                    let s = unquote(val, line_no)?;
+                    match s.as_str() {
+                        "fully_converted" | "partially_converted" | "bridged" | "blocked" => {
+                            m.dependency_status.insert(key.to_string(), s);
+                        }
+                        other => {
+                            return Err(format!(
+                                "cxw.toml:{}: invalid dependency_status '{}' (expected fully_converted, partially_converted, bridged, or blocked)",
+                                line_no, other
+                            ));
+                        }
+                    }
+                }
                 "bindings" => {
                     m.bindings.insert(key.to_string(), unquote(val, line_no)?);
                 }
@@ -158,6 +175,12 @@ impl Manifest {
         if !self.dependencies.is_empty() {
             writeln!(out, "\n[dependencies]").unwrap();
             for (k, v) in &self.dependencies {
+                writeln!(out, "{} = {:?}", k, v).unwrap();
+            }
+        }
+        if !self.dependency_status.is_empty() {
+            writeln!(out, "\n[dependency_status]").unwrap();
+            for (k, v) in &self.dependency_status {
                 writeln!(out, "{} = {:?}", k, v).unwrap();
             }
         }
@@ -291,6 +314,13 @@ emit = "exe"
 [gpu]
 vram_pool_mb = 6144
 
+[dependencies]
+pure_math = "sha256:deadbeef"
+
+[dependency_status]
+pure_math = "fully_converted"
+vault = "partially_converted"
+
 [bindings]
 mathlib = "c_abi"
 
@@ -301,6 +331,8 @@ network = false
         let m = Manifest::parse(toml).unwrap();
         assert_eq!(m.name, "demo_app");
         assert_eq!(m.vram_pool_mb, 6144);
+        assert_eq!(m.dependency_status.get("pure_math").map(String::as_str), Some("fully_converted"));
+        assert_eq!(m.dependency_status.get("vault").map(String::as_str), Some("partially_converted"));
         assert_eq!(m.bindings.get("mathlib").map(String::as_str), Some("c_abi"));
         assert_eq!(m.permissions.get("filesystem"), Some(&true));
         let re = Manifest::parse(&m.to_toml()).unwrap();
@@ -312,5 +344,6 @@ network = false
         assert!(Manifest::parse("[package]\nname = \"x\"\nentry = \"../evil.cxw\"\n").is_err());
         assert!(Manifest::parse("[package]\nname = \"a\"\nname = \"b\"\n").is_err());
         assert!(Manifest::parse("[gpu]\nvram_pool_mb = nope\n[package]\nname = \"a\"\n").is_err());
+        assert!(Manifest::parse("[package]\nname = \"a\"\n[dependency_status]\nfoo = \"magic\"\n").is_err());
     }
 }

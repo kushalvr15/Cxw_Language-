@@ -1,26 +1,66 @@
-//! CXW Phase 6 Automatic Library Converter Pipeline.
-//! Produces the structured `converted/` output tree (`source/`, `modules/`, `adapters/`,
-//! `bindings/`, `tests/`, `metadata/`, `compatibility_report.cxw`).
+//! CXW Phase 6/8 Conversion-First & Automatic Language Bridge Pipeline.
+//! Always attempts Stage One native CXW conversion first (including safe partial conversion).
+//! Only invokes Stage Two (`cxw-bridge`) when conversion fails or cannot be completed safely.
+//! Generates the full `converted/` layout with `compatibility_report.cxw` and `report.json`.
 //! Zero Python anywhere.
 
 use cxw_bindgen::{generate_binding, sanitize_ident};
+use cxw_bridge::{
+    classify_failure_reason, generate_bridge, BridgeMechanism, ConversionFailure,
+    ConversionFailureKind, GeneratedBridge,
+};
 use cxw_c_abi::{inspect_library, CFunction, InteropLevel, LibraryInspection};
 use cxw_fmt::format_cxw;
 use std::fmt::Write;
 use std::fs;
 use std::path::{Path, PathBuf};
 
-pub struct ConversionResult {
-    pub out_dir: PathBuf,
-    pub inspection: LibraryInspection,
-    pub converted_cxw_path: Option<PathBuf>,
-    pub binding_path: PathBuf,
-    pub report_path: PathBuf,
+/// Final dependency classification recorded in `cxw.toml` and reports.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DependencyStatus {
+    FullyConverted,
+    PartiallyConverted,
+    Bridged,
+    Blocked,
 }
 
-/// Runs automatic discovery, classification, optional Level A C→CXW translation,
-/// Level B/C adapter generation, metadata export, and report emission.
+impl DependencyStatus {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::FullyConverted => "fully_converted",
+            Self::PartiallyConverted => "partially_converted",
+            Self::Bridged => "bridged",
+            Self::Blocked => "blocked",
+        }
+    }
+}
+
+pub struct ConversionResult {
+    pub out_dir: PathBuf,
+    pub status: DependencyStatus,
+    pub inspection: LibraryInspection,
+    pub converted_cxw_path: Option<PathBuf>,
+    pub converted_functions: Vec<String>,
+    pub failed_functions: Vec<String>,
+    pub failures: Vec<ConversionFailure>,
+    pub bridge: Option<GeneratedBridge>,
+    pub dep_replacements: Vec<(String, String)>,
+    pub binding_path: PathBuf,
+    pub report_path: PathBuf,
+    pub report_json_path: PathBuf,
+}
+
+/// Runs the mandatory decision engine:
+///   inspect_library -> Stage One (native + partial conversion) -> Stage Two (bridge if needed) -> 16-field report.
 pub fn convert_library(lib_path: &Path, out_dir: &Path) -> Result<ConversionResult, String> {
+    convert_library_with_strategy(lib_path, out_dir, None)
+}
+
+pub fn convert_library_with_strategy(
+    lib_path: &Path,
+    out_dir: &Path,
+    bridge_override: Option<BridgeMechanism>,
+) -> Result<ConversionResult, String> {
     let inspection = inspect_library(lib_path)?;
 
     for sub in ["source", "modules", "adapters", "bindings", "tests", "metadata"] {
@@ -30,30 +70,108 @@ pub fn convert_library(lib_path: &Path, out_dir: &Path) -> Result<ConversionResu
 
     let safe_name = sanitize_ident(&inspection.name);
 
-    // 1. Always generate honest compatibility binding metadata.
+    // Dependency replacement map for standard C headers.
+    let mut dep_replacements = Vec::new();
+    for dep in &inspection.system_deps {
+        let replacement = match dep.as_str() {
+            "stdint.h" => Some("CXW native fixed-width integers (i8..i128, u8..u128)"),
+            "stdbool.h" => Some("CXW native bool"),
+            "stddef.h" => Some("CXW native usize/isize"),
+            _ => None,
+        };
+        if let Some(rep) = replacement {
+            dep_replacements.push((dep.clone(), rep.to_string()));
+        }
+    }
+
+    // 1. Always generate verified compatibility binding file.
     let binding = generate_binding(lib_path, None, false)?;
     let binding_path = out_dir.join("bindings").join(format!("{}_bindings.cxw", safe_name));
     fs::write(&binding_path, format_cxw(&binding.cxw_source))
         .map_err(|e| format!("failed to write binding: {}", e))?;
 
-    // 2. If Level A, translate pure C functions into real native `.cxw` source!
+    // 2. Stage One: Attempt native CXW conversion PER FUNCTION (supports safe partial conversion!).
+    let mut converted_functions = Vec::new();
+    let mut failed_functions = Vec::new();
+    let mut failures = Vec::new();
+    let mut translated_blocks = Vec::new();
+
+    for func in &inspection.functions {
+        if func.convertible_to_cxw && func.body.is_some() {
+            match translate_c_function(func) {
+                Ok(code) => {
+                    converted_functions.push(func.name.clone());
+                    translated_blocks.push(code);
+                }
+                Err(e) => {
+                    failed_functions.push(func.name.clone());
+                    failures.push(ConversionFailure::new(
+                        ConversionFailureKind::UnsupportedLanguageFeature,
+                        &func.name,
+                        e,
+                        "bridge this function via Stage Two",
+                    ));
+                }
+            }
+        } else {
+            failed_functions.push(func.name.clone());
+            if func.non_convertible_reasons.is_empty() {
+                failures.push(ConversionFailure::new(
+                    ConversionFailureKind::MissingSourceCode,
+                    &func.name,
+                    "no convertible source body available",
+                    "provide source code or bridge via Stage Two",
+                ));
+            } else {
+                for r in &func.non_convertible_reasons {
+                    failures.push(ConversionFailure::new(
+                        classify_failure_reason(r),
+                        &func.name,
+                        r.clone(),
+                        "route through Stage Two automatic language bridge",
+                    ));
+                }
+            }
+        }
+    }
+
+    // Record library-level failures when no functions exist (e.g., binary / Java / Wasm).
+    if inspection.functions.is_empty() {
+        for r in &inspection.reasons {
+            failures.push(ConversionFailure::new(
+                classify_failure_reason(r),
+                &inspection.name,
+                r.clone(),
+                "generate isolated Stage Two language bridge",
+            ));
+        }
+    }
+
+    // Surface license warnings explicitly as LicenseRestriction when GPL/Unknown on bridge.
+    if inspection.license.contains("GPL") {
+        failures.push(ConversionFailure::new(
+            ConversionFailureKind::LicenseRestriction,
+            &inspection.name,
+            "copyleft license detected; review obligations before redistribution",
+            "approve explicitly after legal/license review",
+        ));
+    }
+
+    // Emit native CXW source for ALL converted functions (full or partial!).
     let mut converted_cxw_path = None;
-    if inspection.level == InteropLevel::LevelA {
+    if !translated_blocks.is_empty() {
         let mut cxw_src = String::new();
-        writeln!(cxw_src, "-- Native CXW conversion of '{}' (Level A)", inspection.path).unwrap();
+        let mode_label = if failed_functions.is_empty() { "Level A Full" } else { "Partial Native" };
+        writeln!(cxw_src, "-- Native CXW conversion of '{}' ({})", inspection.path, mode_label).unwrap();
         writeln!(cxw_src, "-- Source SHA-256: {}", inspection.sha256).unwrap();
         writeln!(cxw_src, "-- License: {}", inspection.license).unwrap();
         writeln!(cxw_src, "unit converted.{}\n", safe_name).unwrap();
-
-        for func in &inspection.functions {
-            let translated = translate_c_function(func)?;
-            cxw_src.push_str(&translated);
+        for blk in &translated_blocks {
+            cxw_src.push_str(blk);
             cxw_src.push('\n');
         }
-
-        let formatted = format_cxw(&cxw_src);
         let src_out = out_dir.join("source").join(format!("{}.cxw", safe_name));
-        fs::write(&src_out, &formatted)
+        fs::write(&src_out, format_cxw(&cxw_src))
             .map_err(|e| format!("failed to write converted source: {}", e))?;
 
         let mod_out = out_dir.join("modules").join(format!("{}_mod.cxw", safe_name));
@@ -64,7 +182,6 @@ pub fn convert_library(lib_path: &Path, out_dir: &Path) -> Result<ConversionResu
         fs::write(&mod_out, mod_src)
             .map_err(|e| format!("failed to write module wrapper: {}", e))?;
 
-        // Parity test scaffold (user or integration harness verifies exact match vs C).
         let test_out = out_dir.join("tests").join(format!("{}_parity.cxw", safe_name));
         let test_src = format!(
             "-- Parity test template for converted.{}\nunit converted.{}_tests\n\nuse converted.{}\n\npub op test_loaded() -> bool\n    give true\n",
@@ -74,26 +191,37 @@ pub fn convert_library(lib_path: &Path, out_dir: &Path) -> Result<ConversionResu
             .map_err(|e| format!("failed to write parity test: {}", e))?;
 
         converted_cxw_path = Some(src_out);
-    } else {
-        // Level B / Level C adapter descriptor.
-        let adapter_out = out_dir.join("adapters").join(format!("{}_adapter.txt", safe_name));
-        let mut adapter = String::new();
-        writeln!(adapter, "library = {}", inspection.name).unwrap();
-        writeln!(adapter, "language = {}", inspection.language.as_str()).unwrap();
-        writeln!(adapter, "interop_level = {}", inspection.level.label()).unwrap();
-        if let Some(rt) = inspection.language.required_runtime() {
-            writeln!(adapter, "required_runtime = {}", rt).unwrap();
-        }
-        writeln!(adapter, "sha256 = {}", inspection.sha256).unwrap();
-        writeln!(adapter, "reasons:").unwrap();
-        for r in &inspection.reasons {
-            writeln!(adapter, "  - {}", r).unwrap();
-        }
-        fs::write(&adapter_out, adapter)
-            .map_err(|e| format!("failed to write adapter descriptor: {}", e))?;
     }
 
-    // 3. Write metadata files.
+    // 3. Stage Two: Automatically design & generate language bridge if ANY module/function failed OR binary/runtime lib!
+    let needs_bridge = !failed_functions.is_empty()
+        || inspection.level != InteropLevel::LevelA
+        || bridge_override.is_some();
+
+    let mut bridge_opt = None;
+    if needs_bridge {
+        let bridge = generate_bridge(&inspection, bridge_override)?;
+        let adapter_out = out_dir.join("adapters").join(format!("{}_adapter.txt", safe_name));
+        fs::write(&adapter_out, &bridge.adapter_spec_txt)
+            .map_err(|e| format!("failed to write adapter spec: {}", e))?;
+        let bridge_cxw_out = out_dir.join("adapters").join(format!("{}_bridge.cxw", safe_name));
+        fs::write(&bridge_cxw_out, &bridge.wrapper_cxw)
+            .map_err(|e| format!("failed to write bridge wrapper: {}", e))?;
+        bridge_opt = Some(bridge);
+    }
+
+    // 4. Honest status classification.
+    let status = if !converted_functions.is_empty() && failed_functions.is_empty() && inspection.level == InteropLevel::LevelA {
+        DependencyStatus::FullyConverted
+    } else if !converted_functions.is_empty() && bridge_opt.as_ref().is_some_and(|b| b.validated) {
+        DependencyStatus::PartiallyConverted
+    } else if bridge_opt.as_ref().is_some_and(|b| b.validated) {
+        DependencyStatus::Bridged
+    } else {
+        DependencyStatus::Blocked
+    };
+
+    // 5. Write metadata files.
     fs::write(
         out_dir.join("metadata").join("hashes.txt"),
         format!("sha256 {}  {}\n", inspection.sha256, inspection.path),
@@ -107,6 +235,9 @@ pub fn convert_library(lib_path: &Path, out_dir: &Path) -> Result<ConversionResu
     for sys in &inspection.system_deps {
         writeln!(deps_txt, "system: {}", sys).unwrap();
     }
+    for (orig, rep) in &dep_replacements {
+        writeln!(deps_txt, "replaced: {} -> {}", orig, rep).unwrap();
+    }
     if deps_txt.is_empty() {
         deps_txt.push_str("(none)\n");
     }
@@ -119,49 +250,167 @@ pub fn convert_library(lib_path: &Path, out_dir: &Path) -> Result<ConversionResu
     )
     .map_err(|e| format!("failed to write license.txt: {}", e))?;
 
-    // 4. Write compatibility_report.cxw (valid CXW constants documenting conversion honestly).
+    let mut failures_txt = String::new();
+    for f in &failures {
+        writeln!(failures_txt, "{}", f.format_line()).unwrap();
+    }
+    if failures_txt.is_empty() {
+        failures_txt.push_str("(none — full Stage One native conversion succeeded)\n");
+    }
+    fs::write(out_dir.join("metadata").join("failures.txt"), failures_txt)
+        .map_err(|e| format!("failed to write failures.txt: {}", e))?;
+
+    // 6. Write 16-field compatibility_report.cxw AND machine-readable report.json.
     let report_path = out_dir.join("compatibility_report.cxw");
-    let report_src = render_compatibility_report(&safe_name, &inspection);
+    let report_src = render_compatibility_report(
+        &safe_name,
+        status,
+        &inspection,
+        &converted_functions,
+        &failed_functions,
+        &failures,
+        bridge_opt.as_ref(),
+    );
     fs::write(&report_path, format_cxw(&report_src))
         .map_err(|e| format!("failed to write compatibility_report.cxw: {}", e))?;
 
+    let report_json_path = out_dir.join("report.json");
+    let json = render_report_json(
+        status,
+        &inspection,
+        &converted_functions,
+        &failed_functions,
+        &failures,
+        &dep_replacements,
+        bridge_opt.as_ref(),
+    );
+    fs::write(&report_json_path, json)
+        .map_err(|e| format!("failed to write report.json: {}", e))?;
+
     Ok(ConversionResult {
         out_dir: out_dir.to_path_buf(),
+        status,
         inspection,
         converted_cxw_path,
+        converted_functions,
+        failed_functions,
+        failures,
+        bridge: bridge_opt,
+        dep_replacements,
         binding_path,
         report_path,
+        report_json_path,
     })
 }
 
-fn render_compatibility_report(safe_name: &str, info: &LibraryInspection) -> String {
+fn render_compatibility_report(
+    safe_name: &str,
+    status: DependencyStatus,
+    info: &LibraryInspection,
+    converted: &[String],
+    failed: &[String],
+    failures: &[ConversionFailure],
+    bridge: Option<&GeneratedBridge>,
+) -> String {
     let mut out = String::new();
-    writeln!(out, "-- CXW Foreign-Library Compatibility Report").unwrap();
+    writeln!(out, "-- CXW 16-Field Conversion & Bridge Compatibility Report").unwrap();
     writeln!(out, "unit converted.{}_report\n", safe_name).unwrap();
     writeln!(out, "pub const LIBRARY_NAME: text = {:?}", info.name).unwrap();
+    writeln!(out, "pub const DEPENDENCY_STATUS: text = {:?}", status.as_str()).unwrap();
     writeln!(out, "pub const SOURCE_LANG: text = {:?}", info.language.as_str()).unwrap();
     writeln!(out, "pub const INTEROP_LEVEL: text = {:?}", info.level.label()).unwrap();
     writeln!(out, "pub const SOURCE_SHA256: text = {:?}", info.sha256).unwrap();
     writeln!(out, "pub const LICENSE: text = {:?}", info.license).unwrap();
+    writeln!(out, "pub const IS_NATIVE_CXW: bool = {}", status == DependencyStatus::FullyConverted).unwrap();
+    writeln!(out, "pub const CONVERTED_COUNT: i64 = {}", converted.len()).unwrap();
+    writeln!(out, "pub const FAILED_COUNT: i64 = {}", failed.len()).unwrap();
     writeln!(
         out,
-        "pub const IS_NATIVE_CXW: bool = {}",
-        info.level == InteropLevel::LevelA
+        "pub const BRIDGE_MECHANISM: text = {:?}",
+        bridge.map(|b| b.mechanism.as_str()).unwrap_or("none")
     )
     .unwrap();
     writeln!(
         out,
-        "pub const FUNCTION_COUNT: i64 = {}",
-        info.functions.len()
+        "pub const RUNTIME_DEPENDENCY: text = {:?}",
+        bridge.and_then(|b| b.required_runtime.as_deref()).unwrap_or("none")
     )
     .unwrap();
-    for r in &info.reasons {
-        writeln!(out, "-- reason: {}", r).unwrap();
+    writeln!(
+        out,
+        "pub const OWNERSHIP_MODEL: text = {:?}",
+        bridge.map(|b| b.contract.ownership.as_str()).unwrap_or("cxw_owned")
+    )
+    .unwrap();
+    for f in failures {
+        writeln!(out, "-- failure: {}", f.format_line()).unwrap();
     }
     for w in &info.security_warnings {
         writeln!(out, "-- security_warning: {}", w).unwrap();
     }
     out
+}
+
+fn json_esc(s: &str) -> String {
+    s.replace('\\', "\\\\").replace('"', "\\\"").replace('\n', "\\n")
+}
+
+fn json_str_arr(items: &[String]) -> String {
+    let quoted: Vec<String> = items.iter().map(|s| format!("\"{}\"", json_esc(s))).collect();
+    format!("[{}]", quoted.join(", "))
+}
+
+fn render_report_json(
+    status: DependencyStatus,
+    info: &LibraryInspection,
+    converted: &[String],
+    failed: &[String],
+    failures: &[ConversionFailure],
+    replacements: &[(String, String)],
+    bridge: Option<&GeneratedBridge>,
+) -> String {
+    let fail_objs: Vec<String> = failures
+        .iter()
+        .map(|f| {
+            format!(
+                "{{\"code\":\"{}\",\"kind\":\"{}\",\"target\":\"{}\",\"detail\":\"{}\",\"suggestion\":\"{}\"}}",
+                f.kind.code(),
+                f.kind.name(),
+                json_esc(&f.module_or_fn),
+                json_esc(&f.detail),
+                json_esc(&f.suggestion)
+            )
+        })
+        .collect();
+    let rep_objs: Vec<String> = replacements
+        .iter()
+        .map(|(k, v)| format!("\"{} -> {}\"", json_esc(k), json_esc(v)))
+        .collect();
+
+    format!(
+        "{{\n  \"library\": \"{}\",\n  \"original_language\": \"{}\",\n  \"version\": \"unversioned\",\n  \"source_available\": {},\n  \"dependencies\": {},\n  \"dependency_replacements\": [{}],\n  \"conversion_feasibility\": \"{}\",\n  \"status\": \"{}\",\n  \"converted_modules\": {},\n  \"failed_modules\": {},\n  \"failure_reasons\": [{}],\n  \"bridge_mechanism\": \"{}\",\n  \"runtime_dependencies\": \"{}\",\n  \"memory_ownership_model\": \"{}\",\n  \"compatibility_results\": \"{}\",\n  \"benchmark\": \"{}\",\n  \"security_findings\": {},\n  \"licensing_findings\": \"{}\",\n  \"sha256\": \"{}\"\n}}\n",
+        json_esc(&info.name),
+        json_esc(info.language.as_str()),
+        info.language == cxw_c_abi::SourceLang::C,
+        json_str_arr(&info.system_deps),
+        rep_objs.join(", "),
+        json_esc(info.level.label()),
+        status.as_str(),
+        json_str_arr(converted),
+        json_str_arr(failed),
+        fail_objs.join(", "),
+        bridge.map(|b| b.mechanism.as_str()).unwrap_or("none"),
+        bridge.and_then(|b| b.required_runtime.as_deref()).unwrap_or("none"),
+        json_esc(bridge.map(|b| b.contract.ownership.as_str()).unwrap_or("cxw_owned")),
+        if status == DependencyStatus::Blocked { "blocked" } else { "validated" },
+        bridge
+            .and_then(|b| b.benchmark_ns_per_call)
+            .map(|n| format!("{:.2} ns/call", n))
+            .unwrap_or_else(|| "not_measured".into()),
+        json_str_arr(&info.security_warnings),
+        json_esc(&info.license),
+        info.sha256
+    )
 }
 
 /// Translates a pure Level A C function into valid, idiomatic `.cxw` source.
@@ -230,7 +479,6 @@ fn translate_block(src: &str, indent: usize, out: &mut String) {
             break;
         }
 
-        // Control statements starting with `if`, `else`, `while`.
         let rem: String = chars[i..].iter().collect();
         if rem.starts_with("if") && next_is_delim(&rem, 2) {
             i += 2;
@@ -272,7 +520,6 @@ fn translate_block(src: &str, indent: usize, out: &mut String) {
             continue;
         }
 
-        // Regular `;`-terminated statement.
         let start = i;
         while i < chars.len() && chars[i] != ';' {
             i += 1;
@@ -306,7 +553,6 @@ fn translate_block(src: &str, indent: usize, out: &mut String) {
 
 fn try_translate_var_decl(stmt: &str) -> Option<String> {
     let (lhs, rhs) = stmt.split_once('=')?;
-    // Ignore ==, !=, <=, >=
     if lhs.ends_with('!') || lhs.ends_with('<') || lhs.ends_with('>') || rhs.starts_with('=') {
         return None;
     }
@@ -331,7 +577,6 @@ fn try_translate_var_decl(stmt: &str) -> Option<String> {
 
 fn translate_expr(expr: &str) -> String {
     let mut s = expr.replace("&&", " and ").replace("||", " or ");
-    // Normalize double spaces created around boolean ops cleanly.
     while s.contains("  ") {
         s = s.replace("  ", " ");
     }

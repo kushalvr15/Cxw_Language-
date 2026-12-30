@@ -1,0 +1,270 @@
+-- CXW Core-Subset Self-Hosted Compiler (written 100% in CXW)
+-- Reads a .cxw source file from argv[1], parses the core subset:
+--   - optional 'unit <path>' and '--' comments
+--   - 'op main() -> i32'
+--   - 'println_text("...")' statements
+--   - 'give <int> [(+|-|*) <int>]' return statement
+-- Emits real runnable x86-64 AT&T GAS assembly to argv[2] using Linux syscalls.
+-- Zero libc, zero Rust runtime, zero Python.
+unit bootstrap.cxwc
+
+op is_space(ch: i64) -> bool
+    give ch == 32 or ch == 9 or ch == 13 or ch == 10
+
+op is_h_space(ch: i64) -> bool
+    give ch == 32 or ch == 9 or ch == 13
+
+op is_digit(ch: i64) -> bool
+    give ch >= 48 and ch <= 57
+
+op is_alpha(ch: i64) -> bool
+    give (ch >= 65 and ch <= 90) or (ch >= 97 and ch <= 122) or ch == 95
+
+op is_alnum(ch: i64) -> bool
+    give is_alpha(ch) or is_digit(ch)
+
+op skip_ws_and_comments(src: i64, len: i64, start: i64) -> i64
+    var i: i64 = start
+    loop while i < len
+        bind ch: i64 = rt_load_u8(src, i)
+        when is_space(ch)
+            i += 1
+        else when ch == 45 and (i + 1) < len and rt_load_u8(src, i + 1) == 45
+            loop while i < len and rt_load_u8(src, i) != 10
+                i += 1
+        else
+            stop
+    give i
+
+op skip_to_eol(src: i64, len: i64, start: i64) -> i64
+    var i: i64 = start
+    loop while i < len and rt_load_u8(src, i) != 10
+        i += 1
+    when i < len
+        i += 1
+    give i
+
+op skip_h_space(src: i64, len: i64, start: i64) -> i64
+    var i: i64 = start
+    loop while i < len and is_h_space(rt_load_u8(src, i))
+        i += 1
+    give i
+
+op read_ident_end(src: i64, len: i64, start: i64) -> i64
+    var i: i64 = start
+    loop while i < len and is_alnum(rt_load_u8(src, i))
+        i += 1
+    give i
+
+op eq_kw_give(src: i64, s: i64, e: i64) -> bool
+    when (e - s) != 4
+        give false
+    give rt_load_u8(src, s) == 103 and rt_load_u8(src, s + 1) == 105 and rt_load_u8(src, s + 2) == 118 and rt_load_u8(src, s + 3) == 101
+
+op eq_kw_unit(src: i64, s: i64, e: i64) -> bool
+    when (e - s) != 4
+        give false
+    give rt_load_u8(src, s) == 117 and rt_load_u8(src, s + 1) == 110 and rt_load_u8(src, s + 2) == 105 and rt_load_u8(src, s + 3) == 116
+
+op eq_kw_op(src: i64, s: i64, e: i64) -> bool
+    when (e - s) != 2
+        give false
+    give rt_load_u8(src, s) == 111 and rt_load_u8(src, s + 1) == 112
+
+op eq_kw_main(src: i64, s: i64, e: i64) -> bool
+    when (e - s) != 4
+        give false
+    give rt_load_u8(src, s) == 109 and rt_load_u8(src, s + 1) == 97 and rt_load_u8(src, s + 2) == 105 and rt_load_u8(src, s + 3) == 110
+
+op eq_kw_println_text(src: i64, s: i64, e: i64) -> bool
+    when (e - s) != 12
+        give false
+    bind c0: bool = rt_load_u8(src, s) == 112 and rt_load_u8(src, s + 1) == 114 and rt_load_u8(src, s + 2) == 105 and rt_load_u8(src, s + 3) == 110
+    bind c1: bool = rt_load_u8(src, s + 4) == 116 and rt_load_u8(src, s + 5) == 108 and rt_load_u8(src, s + 6) == 110 and rt_load_u8(src, s + 7) == 95
+    bind c2: bool = rt_load_u8(src, s + 8) == 116 and rt_load_u8(src, s + 9) == 101 and rt_load_u8(src, s + 10) == 120 and rt_load_u8(src, s + 11) == 116
+    give c0 and c1 and c2
+
+op parse_i64(src: i64, len: i64, start: i64, out_pos: i64) -> i64
+    var i: i64 = skip_h_space(src, len, start)
+    var neg: bool = false
+    when i < len and rt_load_u8(src, i) == 45
+        neg = true
+        i += 1
+    var acc: i64 = 0
+    loop while i < len and is_digit(rt_load_u8(src, i))
+        acc = acc * 10 + (rt_load_u8(src, i) - 48)
+        i += 1
+    when neg
+        acc = 0 - acc
+    -- Encode end cursor cleanly using 3 little-endian base-256 bytes in out_pos
+    bind b0: i64 = i % 256
+    bind r1: i64 = i / 256
+    bind b1: i64 = r1 % 256
+    bind r2: i64 = r1 / 256
+    bind b2: i64 = r2 % 256
+    rt_store_u8(out_pos, 0, b0)
+    rt_store_u8(out_pos, 1, b1)
+    rt_store_u8(out_pos, 2, b2)
+    give acc
+
+op load_pos(pos_buf: i64) -> i64
+    bind b0: i64 = rt_load_u8(pos_buf, 0)
+    bind b1: i64 = rt_load_u8(pos_buf, 1)
+    bind b2: i64 = rt_load_u8(pos_buf, 2)
+    give b0 + b1 * 256 + b2 * 65536
+
+op append_slice(dst: i64, dst_len: i64, src: i64, s: i64, e: i64) -> i64
+    var out_len: i64 = dst_len
+    var i: i64 = s
+    loop while i < e
+        out_len = rt_buf_append_byte(dst, out_len, rt_load_u8(src, i))
+        i += 1
+    give out_len
+
+op main() -> i32
+    when rt_argc() < 3
+        println_text("usage: cxwc <input.cxw> <output.s>")
+        give 2
+
+    bind in_path: i64 = rt_argv(1)
+    bind out_path: i64 = rt_argv(2)
+
+    bind in_fd: i64 = rt_open_read(in_path)
+    when in_fd < 0
+        println_text("error: cannot open input .cxw file")
+        give 1
+
+    bind src_cap: i64 = 65536
+    bind src: i64 = rt_heap_alloc(src_cap)
+    bind text_buf: i64 = rt_heap_alloc(65536)
+    bind ro_buf: i64 = rt_heap_alloc(65536)
+    bind pos_buf: i64 = rt_heap_alloc(16)
+
+    bind src_len: i64 = rt_read(in_fd, src, src_cap - 1)
+    rt_close(in_fd)
+    when src_len <= 0
+        println_text("error: input file is empty or unreadable")
+        rt_heap_free(src)
+        rt_heap_free(text_buf)
+        rt_heap_free(ro_buf)
+        rt_heap_free(pos_buf)
+        give 1
+    rt_store_u8(src, src_len, 0)
+
+    var tlen: i64 = 0
+    var rlen: i64 = 0
+    var str_id: i64 = 0
+    var saw_main: bool = false
+    var saw_give: bool = false
+    var i: i64 = 0
+
+    -- Emit assembly header
+    tlen = rt_buf_append_cstr(text_buf, tlen, ".text\n")
+    tlen = rt_buf_append_cstr(text_buf, tlen, ".global cxw_main\n")
+    tlen = rt_buf_append_cstr(text_buf, tlen, ".extern cxw_rt_println_text\n\n")
+    tlen = rt_buf_append_cstr(text_buf, tlen, "cxw_main:\n")
+    tlen = rt_buf_append_cstr(text_buf, tlen, "    push %rbp\n")
+    tlen = rt_buf_append_cstr(text_buf, tlen, "    mov %rsp, %rbp\n")
+
+    rlen = rt_buf_append_cstr(ro_buf, rlen, "\n.section .rodata\n")
+
+    loop while i < src_len
+        i = skip_ws_and_comments(src, src_len, i)
+        when i >= src_len
+            stop
+        bind ch: i64 = rt_load_u8(src, i)
+        when !is_alpha(ch)
+            i = skip_to_eol(src, src_len, i)
+            skip
+        bind id_end: i64 = read_ident_end(src, src_len, i)
+        when eq_kw_unit(src, i, id_end)
+            i = skip_to_eol(src, src_len, id_end)
+        else when eq_kw_op(src, i, id_end)
+            bind name_s: i64 = skip_h_space(src, src_len, id_end)
+            bind name_e: i64 = read_ident_end(src, src_len, name_s)
+            when eq_kw_main(src, name_s, name_e)
+                saw_main = true
+            i = skip_to_eol(src, src_len, name_e)
+        else when eq_kw_println_text(src, i, id_end)
+            var j: i64 = skip_h_space(src, src_len, id_end)
+            when j < src_len and rt_load_u8(src, j) == 40
+                j = skip_h_space(src, src_len, j + 1)
+                when j < src_len and rt_load_u8(src, j) == 34
+                    bind str_s: i64 = j + 1
+                    var str_e: i64 = str_s
+                    loop while str_e < src_len and rt_load_u8(src, str_e) != 34
+                        when rt_load_u8(src, str_e) == 92 and (str_e + 1) < src_len
+                            str_e += 2
+                        else
+                            str_e += 1
+                    rlen = rt_buf_append_cstr(ro_buf, rlen, ".Lcxwc_str_")
+                    rlen = rt_buf_append_i64(ro_buf, rlen, str_id)
+                    rlen = rt_buf_append_cstr(ro_buf, rlen, ":\n    .asciz \"")
+                    rlen = append_slice(ro_buf, rlen, src, str_s, str_e)
+                    rlen = rt_buf_append_cstr(ro_buf, rlen, "\"\n")
+
+                    tlen = rt_buf_append_cstr(text_buf, tlen, "    lea .Lcxwc_str_")
+                    tlen = rt_buf_append_i64(text_buf, tlen, str_id)
+                    tlen = rt_buf_append_cstr(text_buf, tlen, "(%rip), %rdi\n")
+                    tlen = rt_buf_append_cstr(text_buf, tlen, "    call cxw_rt_println_text\n")
+                    str_id += 1
+            i = skip_to_eol(src, src_len, j)
+        else when eq_kw_give(src, i, id_end)
+            bind lhs: i64 = parse_i64(src, src_len, id_end, pos_buf)
+            var j: i64 = skip_h_space(src, src_len, load_pos(pos_buf))
+            tlen = rt_buf_append_cstr(text_buf, tlen, "    mov $")
+            tlen = rt_buf_append_i64(text_buf, tlen, lhs)
+            tlen = rt_buf_append_cstr(text_buf, tlen, ", %rax\n")
+
+            when j < src_len
+                bind op_ch: i64 = rt_load_u8(src, j)
+                when op_ch == 43 or op_ch == 45 or op_ch == 42
+                    bind rhs: i64 = parse_i64(src, src_len, j + 1, pos_buf)
+                    when op_ch == 43
+                        tlen = rt_buf_append_cstr(text_buf, tlen, "    add $")
+                        tlen = rt_buf_append_i64(text_buf, tlen, rhs)
+                        tlen = rt_buf_append_cstr(text_buf, tlen, ", %rax\n")
+                    else when op_ch == 45
+                        tlen = rt_buf_append_cstr(text_buf, tlen, "    sub $")
+                        tlen = rt_buf_append_i64(text_buf, tlen, rhs)
+                        tlen = rt_buf_append_cstr(text_buf, tlen, ", %rax\n")
+                    else
+                        tlen = rt_buf_append_cstr(text_buf, tlen, "    imul $")
+                        tlen = rt_buf_append_i64(text_buf, tlen, rhs)
+                        tlen = rt_buf_append_cstr(text_buf, tlen, ", %rax\n")
+            saw_give = true
+            tlen = rt_buf_append_cstr(text_buf, tlen, "    pop %rbp\n")
+            tlen = rt_buf_append_cstr(text_buf, tlen, "    ret\n")
+            i = skip_to_eol(src, src_len, j)
+        else
+            i = skip_to_eol(src, src_len, id_end)
+
+    when !saw_main or !saw_give
+        println_text("error: input must contain 'op main() -> i32' and a 'give <expr>' statement")
+        rt_heap_free(src)
+        rt_heap_free(text_buf)
+        rt_heap_free(ro_buf)
+        rt_heap_free(pos_buf)
+        give 3
+
+    rlen = rt_buf_append_cstr(ro_buf, rlen, "\n.section .note.GNU-stack,\"\",@progbits\n")
+
+    bind out_fd: i64 = rt_open_write(out_path)
+    when out_fd < 0
+        println_text("error: cannot open output .s file for writing")
+        rt_heap_free(src)
+        rt_heap_free(text_buf)
+        rt_heap_free(ro_buf)
+        rt_heap_free(pos_buf)
+        give 1
+
+    rt_write_fd(out_fd, text_buf, tlen)
+    rt_write_fd(out_fd, ro_buf, rlen)
+    rt_close(out_fd)
+
+    rt_heap_free(src)
+    rt_heap_free(text_buf)
+    rt_heap_free(ro_buf)
+    rt_heap_free(pos_buf)
+    println_text("cxwc: emitted x86-64 assembly successfully")
+    give 0

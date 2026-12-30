@@ -26,6 +26,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "cxw-bridge"
+version = "0.1.0"
+dependencies = [
+ "cxw-bindgen",
+ "cxw-c-abi",
+ "cxw-fmt",
+]
+
+[[package]]
 name = "cxw-c-abi"
 version = "0.1.0"
 dependencies = [
@@ -39,6 +48,7 @@ dependencies = [
  "cxw-ast",
  "cxw-backend",
  "cxw-bindgen",
+ "cxw-bridge",
  "cxw-c-abi",
  "cxw-converter",
  "cxw-diagnostics",
@@ -62,6 +72,7 @@ version = "0.1.0"
 dependencies = [
  "cxw-backend",
  "cxw-bindgen",
+ "cxw-bridge",
  "cxw-c-abi",
  "cxw-diagnostics",
  "cxw-effects",

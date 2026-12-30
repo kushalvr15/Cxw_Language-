@@ -3,8 +3,9 @@
 use cxw_ast::{TopItemKind, TypeExprKind};
 use cxw_backend::{emit_assembly, TargetTriple};
 use cxw_bindgen::generate_binding;
+use cxw_bridge::BridgeMechanism;
 use cxw_c_abi::{inspect_library, InteropLevel};
-use cxw_converter::convert_library;
+use cxw_converter::{convert_library, convert_library_with_strategy};
 use cxw_diagnostics::{DiagnosticBag, SourceMap};
 use cxw_effects::check_effects;
 use cxw_fmt::format_cxw;
@@ -22,7 +23,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::{Command, ExitCode};
 
-const CXW_VERSION: &str = "0.7.0-phase7";
+const CXW_VERSION: &str = "0.8.0-phase8";
 
 fn main() -> ExitCode {
     let args: Vec<String> = env::args().skip(1).collect();
@@ -50,6 +51,8 @@ fn main() -> ExitCode {
         "run" => cmd_compile(&args[1..], true),
         "bind" => cmd_bind(&args[1..]),
         "convert" | "import" => cmd_convert(&args[1..]),
+        "bridge" => cmd_bridge(&args[1..]),
+        "report" => cmd_report(&args[1..]),
         "add" => cmd_add(&args[1..]),
         "verify" => cmd_verify(&args[1..]),
         "doctor" => cmd_doctor(),
@@ -67,7 +70,7 @@ fn print_help() {
 CXW Compiler & Toolchain v{CXW_VERSION}
 Independent, universal, AI-oriented programming language (zero-Python foundation).
 
-ACTIVE COMMANDS (Phases 1-6):
+ACTIVE COMMANDS (Phases 1-8):
   cxw new <name>
       Scaffold a new CXW project with cxw.toml, src/main.cxw, and tests/basic.cxw.
   cxw build [file.cxw...] [-o <out>] [--release|--debug] [--target=<triple>]
@@ -89,13 +92,17 @@ ACTIVE COMMANDS (Phases 1-6):
   cxw bind <header_or_lib> [--manifest=cxw.toml] [--out=<file.cxw>] [--allow-unlisted]
       Generate allowlist-verified foreign ABI bindings.
   cxw convert|import <foreign_lib> [--out=<converted_dir>]
-      Discover, classify (Level A/B/C), convert or adapt a foreign library.
+      Conversion-first pipeline: try Stage One native conversion, auto-bridge on failure.
+  cxw bridge <foreign_lib> [--out=<converted_dir>] [--strategy=auto|c_abi|dylib|wasm|ipc|shm|rpc|runtime]
+      Explicitly inspect, record conversion failures, and generate a Stage Two language bridge.
+  cxw report <converted_dir> [--format=text|json|cxw]
+      Display the 16-field conversion and bridge compatibility report.
   cxw add <foreign_lib> [--approve]
-      Inspect and register a verified dependency in cxw.toml.
+      Inspect and register a verified dependency and status in cxw.toml.
   cxw verify <hashes.txt>
       Verify SHA-256 package integrity records.
   cxw doctor
-      Inspect host OS/architecture, native toolchain, and zero-Python policy.
+      Inspect host OS/architecture, native toolchain, GPU discovery, and zero-Python policy.
   cxw version
       Print compiler version and host target.
   cxw help
@@ -1009,6 +1016,37 @@ fn cmd_bind(args: &[String]) -> ExitCode {
     }
 }
 
+fn print_conversion_summary(label: &str, res: &cxw_converter::ConversionResult) {
+    println!("{:<12}: {}", label, res.inspection.name);
+    println!("status      : {}", res.status.as_str());
+    println!("language    : {}", res.inspection.language.as_str());
+    println!("level       : {}", res.inspection.level.label());
+    println!("sha256      : {}", res.inspection.sha256);
+    println!("license     : {}", res.inspection.license);
+    println!(
+        "functions   : {} converted, {} failed",
+        res.converted_functions.len(),
+        res.failed_functions.len()
+    );
+    for f in &res.failures {
+        println!("failure     : {}", f.format_line());
+    }
+    if let Some(ref src) = res.converted_cxw_path {
+        println!("cxw source  : {}", src.display());
+    }
+    if let Some(ref b) = res.bridge {
+        println!(
+            "bridge      : {} (runtime: {}, ownership: {})",
+            b.mechanism.as_str(),
+            b.required_runtime.as_deref().unwrap_or("none"),
+            b.contract.ownership
+        );
+    }
+    println!("binding     : {}", res.binding_path.display());
+    println!("report cxw  : {}", res.report_path.display());
+    println!("report json : {}", res.report_json_path.display());
+}
+
 fn cmd_convert(args: &[String]) -> ExitCode {
     let mut lib_path: Option<&str> = None;
     let mut out_dir = PathBuf::from("converted");
@@ -1031,16 +1069,7 @@ fn cmd_convert(args: &[String]) -> ExitCode {
 
     match convert_library(Path::new(lib), &out_dir) {
         Ok(res) => {
-            println!("converted   : {}", res.inspection.name);
-            println!("language    : {}", res.inspection.language.as_str());
-            println!("level       : {}", res.inspection.level.label());
-            println!("sha256      : {}", res.inspection.sha256);
-            println!("license     : {}", res.inspection.license);
-            if let Some(ref src) = res.converted_cxw_path {
-                println!("cxw source  : {}", src.display());
-            }
-            println!("binding     : {}", res.binding_path.display());
-            println!("report      : {}", res.report_path.display());
+            print_conversion_summary("converted", &res);
             ExitCode::SUCCESS
         }
         Err(msg) => {
@@ -1048,6 +1077,116 @@ fn cmd_convert(args: &[String]) -> ExitCode {
             ExitCode::from(1)
         }
     }
+}
+
+fn cmd_bridge(args: &[String]) -> ExitCode {
+    let mut lib_path: Option<&str> = None;
+    let mut out_dir = PathBuf::from("converted");
+    let mut strategy: Option<BridgeMechanism> = None;
+
+    for arg in args {
+        if let Some(p) = arg.strip_prefix("--out=") {
+            out_dir = PathBuf::from(p);
+        } else if let Some(s) = arg.strip_prefix("--strategy=") {
+            if s != "auto" {
+                match BridgeMechanism::parse(s) {
+                    Some(m) => strategy = Some(m),
+                    None => {
+                        eprintln!(
+                            "error: unknown strategy '{}' (expected auto, c_abi, dylib, wasm, ipc, shm, rpc, or runtime)",
+                            s
+                        );
+                        return ExitCode::from(2);
+                    }
+                }
+            }
+        } else if arg.starts_with('-') {
+            eprintln!("error: unknown flag '{}'", arg);
+            return ExitCode::from(2);
+        } else {
+            lib_path = Some(arg.as_str());
+        }
+    }
+
+    let Some(lib) = lib_path else {
+        eprintln!(
+            "error: usage: cxw bridge <foreign_lib> [--out=converted] [--strategy=auto|c_abi|dylib|wasm|ipc|shm|rpc|runtime]"
+        );
+        return ExitCode::from(2);
+    };
+
+    // Policy: always attempt Stage One conversion first and record failures before bridging.
+    match convert_library_with_strategy(Path::new(lib), &out_dir, strategy) {
+        Ok(res) => {
+            print_conversion_summary("bridged", &res);
+            ExitCode::SUCCESS
+        }
+        Err(msg) => {
+            eprintln!("error: {}", msg);
+            ExitCode::from(1)
+        }
+    }
+}
+
+fn cmd_report(args: &[String]) -> ExitCode {
+    let mut dir: Option<&str> = None;
+    let mut format = "text";
+
+    for arg in args {
+        if let Some(f) = arg.strip_prefix("--format=") {
+            format = f;
+        } else if arg.starts_with('-') {
+            eprintln!("error: unknown flag '{}'", arg);
+            return ExitCode::from(2);
+        } else {
+            dir = Some(arg.as_str());
+        }
+    }
+
+    let Some(d) = dir else {
+        eprintln!("error: usage: cxw report <converted_dir> [--format=text|json|cxw]");
+        return ExitCode::from(2);
+    };
+    let root = Path::new(d);
+    let target_file = match format {
+        "json" => root.join("report.json"),
+        "cxw" => root.join("compatibility_report.cxw"),
+        "text" => root.join("report.json"),
+        other => {
+            eprintln!("error: unknown format '{}' (expected text, json, or cxw)", other);
+            return ExitCode::from(2);
+        }
+    };
+
+    let content = match fs::read_to_string(&target_file) {
+        Ok(c) => c,
+        Err(e) => {
+            eprintln!("error: failed to read '{}': {}", target_file.display(), e);
+            return ExitCode::from(1);
+        }
+    };
+
+    if format == "text" {
+        println!("CXW Compatibility Report ({})", root.display());
+        println!("---------------------------------------");
+        for line in content.lines() {
+            let t = line.trim();
+            if t == "{" || t == "}" || t.is_empty() {
+                continue;
+            }
+            println!("  {}", t.trim_end_matches(','));
+        }
+        let failures_path = root.join("metadata").join("failures.txt");
+        if let Ok(fails) = fs::read_to_string(&failures_path) {
+            println!("Failures ({}):", failures_path.display());
+            for line in fails.lines() {
+                println!("  {}", line);
+            }
+        }
+    } else {
+        print!("{}", content);
+    }
+    ExitCode::SUCCESS
 }
 
 fn cmd_add(args: &[String]) -> ExitCode {
@@ -1102,9 +1241,20 @@ fn cmd_add(args: &[String]) -> ExitCode {
         return ExitCode::from(1);
     };
 
+    let dep_status = if info.level == InteropLevel::LevelA {
+        "fully_converted"
+    } else if info.functions.iter().any(|f| f.convertible_to_cxw && f.body.is_some()) {
+        "partially_converted"
+    } else {
+        "bridged"
+    };
+
     manifest
         .dependencies
         .insert(info.name.clone(), format!("sha256:{}", info.sha256));
+    manifest
+        .dependency_status
+        .insert(info.name.clone(), dep_status.into());
     if info.level == InteropLevel::LevelB {
         manifest.bindings.insert(info.name.clone(), "c_abi".into());
     }
@@ -1113,8 +1263,8 @@ fn cmd_add(args: &[String]) -> ExitCode {
         return ExitCode::from(1);
     }
     println!(
-        "added '{}' ({}, sha256:{}) to cxw.toml",
-        info.name, info.level.label(), info.sha256
+        "added '{}' ({}, status={}, sha256:{}) to cxw.toml",
+        info.name, info.level.label(), dep_status, info.sha256
     );
     ExitCode::SUCCESS
 }

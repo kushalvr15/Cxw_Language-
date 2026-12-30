@@ -5,13 +5,14 @@ edition.workspace = true
 license.workspace = true
 
 [dependencies]
-cxw-diagnostics = { path = "../../compiler/diagnostics" }
 cxw-c-abi = { path = "../../interop/c_abi" }
+cxw-bridge = { path = "../../interop/bridge" }
 cxw-bindgen = { path = "../bindgen" }
 cxw-pkg = { path = "../package_manager" }
 cxw-fmt = { path = "../formatter" }
 
 [dev-dependencies]
+cxw-diagnostics = { path = "../../compiler/diagnostics" }
 cxw-parser = { path = "../../compiler/parser" }
 cxw-resolver = { path = "../../compiler/resolver" }
 cxw-types = { path = "../../compiler/types" }
