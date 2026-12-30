@@ -8,7 +8,7 @@ Status values: `NOT STARTED`, `DESIGNED`, `IN PROGRESS`, `IMPLEMENTED`, `TESTED`
 | 2 | Semantic Compiler (resolver, modules, types, generics, effects/capabilities) | `VERIFIED` | Verified on `x86_64-unknown-linux-gnu` (25/25 workspace tests pass, 0 warnings, 0 external crates, 0 Python) |
 | 3 | Memory & IR (hybrid model, ownership/escape, arenas, leases, `.cxw.ir`, optimizer) | `VERIFIED` | Verified on `x86_64-unknown-linux-gnu` (30/30 workspace tests pass, 0 warnings, 0 external crates, 0 Python) |
 | 4 | Native Backend & Runtime (executable codegen, linker, modular OS-abstracted runtime) | `VERIFIED` | Option A verified on `x86_64-unknown-linux-gnu` (8.4 KB static ELF64, 35/35 tests pass, 0 warnings, 0 external crates, 0 libc/Rust/Python); Win64 asm tested (linking requires Windows/MinGW host) |
-| 5 | Standard Library & Developer Ecosystem (`std/*`, concurrency, `cxw.toml`, `fmt`, `test`) | `NOT STARTED` | — |
+| 5 | Standard Library & Developer Ecosystem (`std/*`, concurrency, `cxw.toml`, `fmt`, `test`) | `VERIFIED` | 8 native `.cxw` stdlib modules, `cxw.toml` + SHA-256, `cxw fmt`, `cxw new`, `cxw clean`, native `cxw test` (8/8 CXW tests + 40/40 Rust tests pass, 0 warnings, 0 external crates, 0 Python); OS socket/thread-pool syscalls deferred |
 | 6 | Universal Interop & Library Conversion (Level A/B/C, `cxw bind`, zero Python) | `NOT STARTED` | — |
 | 7 | GPU, Graphics & AI (`vram_pool` 6144 MB default, backends, tensors, autodiff) | `NOT STARTED` | Hardware GPU tests currently `BLOCKED` in CPU-only VM |
 | 8 | Self-Hosting & Ecosystem Independence (`Stage-0 -> Stage-1 -> Stage-2`) | `NOT STARTED` | — |

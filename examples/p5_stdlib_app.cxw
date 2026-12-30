@@ -1,0 +1,25 @@
+unit examples.p5_app
+
+use std.core
+use std.math
+use std.collections
+use std.io
+use std.os
+use std.net
+use std.data
+use std.concurrency
+
+op main() -> i32
+    io.write_line("=== CXW Phase 5 Stdlib Native App ===")
+    io.write_kv_i64("gcd(48, 18)", math.gcd(48, 18))
+    io.write_kv_i64("lcm(12, 18)", math.lcm(12, 18))
+    io.write_kv_i64("isqrt(144)", math.isqrt(144))
+    io.write_kv_i64("factorial(6)", math.factorial(6))
+    io.write_kv_i64("clamp(150, 0, 100)", core.clamp_i64(150, 0, 100))
+    io.write_kv_i64("ring_next(7, 8)", collections.ring_next(7, 8))
+    io.write_kv_i64("align_up(19, 8)", data.align_up(19, 8))
+    io.write_kv_i64("chunks(100, 8)", concurrency.chunk_count(100, 8))
+    io.write_bool(math.is_prime(97))
+    io.write_bool(net.is_http_ok(204))
+    io.write_bool(os.has_perm(os.grant_perm(0, os.PERM_READ), os.PERM_READ))
+    give os.EXIT_OK

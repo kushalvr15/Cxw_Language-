@@ -1,0 +1,15 @@
+unit std.io
+
+pub op write_line(msg: text) -> ()
+    println_text(msg)
+
+pub op write_int(value: i64) -> ()
+    println_i64(value)
+
+pub op write_bool(value: bool) -> ()
+    println_bool(value)
+
+pub op write_kv_i64(label: text, value: i64) -> ()
+    print_text(label)
+    print_text(" = ")
+    println_i64(value)

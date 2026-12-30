@@ -1,13 +1,16 @@
-//! CXW Compiler & Toolchain CLI (Phase 4 — Native Backend & Runtime).
+//! CXW Compiler & Toolchain CLI (Phase 5 — Standard Library & Developer Ecosystem).
 
+use cxw_ast::{TopItemKind, TypeExprKind};
 use cxw_backend::{emit_assembly, TargetTriple};
 use cxw_diagnostics::{DiagnosticBag, SourceMap};
 use cxw_effects::check_effects;
+use cxw_fmt::format_cxw;
 use cxw_ir::{lower_to_ir, validate_ir};
 use cxw_linker::{link_artifact, BuildProfile, EmitKind, LinkConfig};
 use cxw_memory::analyze_memory;
 use cxw_optimizer::{format_liveness, optimize_module};
 use cxw_parser::parse_source;
+use cxw_pkg::{scaffold_project, Manifest};
 use cxw_resolver::{resolve_modules, ModuleInput};
 use cxw_types::check_types;
 use std::env;
@@ -15,7 +18,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::{Command, ExitCode};
 
-const CXW_VERSION: &str = "0.4.0-phase4";
+const CXW_VERSION: &str = "0.5.0-phase5";
 
 fn main() -> ExitCode {
     let args: Vec<String> = env::args().skip(1).collect();
@@ -33,13 +36,15 @@ fn main() -> ExitCode {
             println!("cxw {} (host: {}-{})", CXW_VERSION, env::consts::OS, env::consts::ARCH);
             ExitCode::SUCCESS
         }
+        "new" => cmd_new(&args[1..]),
+        "fmt" => cmd_fmt(&args[1..]),
+        "clean" => cmd_clean(),
+        "test" => cmd_test(&args[1..]),
         "check" => cmd_check(&args[1..]),
         "inspect" => cmd_inspect(&args[1..]),
-        "compile" => cmd_compile(&args[1..], false),
-        "build" => cmd_compile(&args[1..], false),
+        "compile" | "build" => cmd_compile(&args[1..], false),
         "run" => cmd_compile(&args[1..], true),
         "doctor" => cmd_doctor(),
-        "new" | "test" | "fmt" | "clean" => not_yet_implemented(&args[0], "Phase 5"),
         "bind" | "add" | "import" | "convert" | "verify" => not_yet_implemented(&args[0], "Phase 6"),
         other => {
             eprintln!("error: unknown command '{}'\n", other);
@@ -51,7 +56,7 @@ fn main() -> ExitCode {
 
 fn not_yet_implemented(cmd: &str, phase: &str) -> ExitCode {
     eprintln!(
-        "error: 'cxw {}' is not yet implemented (scheduled for {}).\nRun 'cxw help' to see commands active in Phase 4.",
+        "error: 'cxw {}' is not yet implemented (scheduled for {}).\nRun 'cxw help' to see commands active in Phase 5.",
         cmd, phase
     );
     ExitCode::from(2)
@@ -63,13 +68,21 @@ fn print_help() {
 CXW Compiler & Toolchain v{CXW_VERSION}
 Independent, universal, AI-oriented programming language (zero-Python foundation).
 
-ACTIVE COMMANDS (Phases 1-4):
-  cxw build <file.cxw...> [-o <out>] [--release|--debug] [--target=<triple>]
-      Compile and link a standalone native executable (zero libc / zero Rust runtime).
-  cxw run <file.cxw...> [--release|--debug] [-- args...]
-      Compile and immediately execute a CXW program natively.
+ACTIVE COMMANDS (Phases 1-5):
+  cxw new <name>
+      Scaffold a new CXW project with cxw.toml, src/main.cxw, and tests/basic.cxw.
+  cxw build [file.cxw...] [-o <out>] [--release|--debug] [--target=<triple>]
+      Build native executable (reads cxw.toml automatically if no files specified).
+  cxw run [file.cxw...] [--release|--debug] [-- args...]
+      Compile and execute a CXW program natively.
   cxw compile <file.cxw...> [-o <out>] [--emit=exe|obj|staticlib|dylib|asm] [--target=<triple>] [--release|--debug]
-      Emit native assembly, object file, static library, dynamic library, or executable.
+      Emit native assembly, object, static library, dynamic library, or executable.
+  cxw test <file.cxw...>
+      Discover 'op test_*() -> bool' tests, compile natively, and execute them.
+  cxw fmt <file.cxw...> [--check]
+      Format CXW files canonically (4-space indent, LF endings, trimmed trailing space).
+  cxw clean
+      Remove build outputs under target/cxw.
   cxw check <file.cxw...> [--syntax-only] [--diagnostics=json]
       Run lex, parse, resolve, type-check, effects, memory/escape, and IR validation.
   cxw inspect tokens|ast|types|ir <file.cxw...> [--opt] [--liveness] [--emit-ir=<path>]
@@ -82,13 +95,279 @@ ACTIVE COMMANDS (Phases 1-4):
       Show this help message.
 
 PLANNED COMMANDS (not yet implemented):
-  Phase 5: new, test, fmt, clean
   Phase 6: bind, add, import, convert, verify"
     );
 }
 
 fn load_file(path_str: &str) -> Result<String, String> {
     fs::read_to_string(path_str).map_err(|e| format!("failed to read '{}': {}", path_str, e))
+}
+
+fn cmd_new(args: &[String]) -> ExitCode {
+    let Some(name) = args.first() else {
+        eprintln!("error: missing project name\nusage: cxw new <name>");
+        return ExitCode::from(2);
+    };
+    let cwd = env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
+    match scaffold_project(&cwd, name) {
+        Ok(dir) => {
+            println!("created CXW project at {}", dir.display());
+            ExitCode::SUCCESS
+        }
+        Err(msg) => {
+            eprintln!("error: {}", msg);
+            ExitCode::from(1)
+        }
+    }
+}
+
+fn cmd_fmt(args: &[String]) -> ExitCode {
+    let mut check_only = false;
+    let mut files: Vec<&str> = Vec::new();
+    for arg in args {
+        if arg == "--check" {
+            check_only = true;
+        } else if arg.starts_with('-') {
+            eprintln!("error: unknown flag '{}'", arg);
+            return ExitCode::from(2);
+        } else {
+            files.push(arg.as_str());
+        }
+    }
+    if files.is_empty() {
+        eprintln!("error: missing source file path\nusage: cxw fmt <file.cxw...> [--check]");
+        return ExitCode::from(2);
+    }
+
+    let mut needs_format = 0usize;
+    for path in files {
+        let src = match load_file(path) {
+            Ok(s) => s,
+            Err(msg) => {
+                eprintln!("error: {}", msg);
+                return ExitCode::from(1);
+            }
+        };
+        let formatted = format_cxw(&src);
+        if formatted != src {
+            needs_format += 1;
+            if check_only {
+                eprintln!("would reformat: {}", path);
+            } else if let Err(e) = fs::write(path, formatted) {
+                eprintln!("error: failed to write '{}': {}", path, e);
+                return ExitCode::from(1);
+            } else {
+                println!("formatted: {}", path);
+            }
+        }
+    }
+
+    if check_only && needs_format > 0 {
+        eprintln!("summary: {} file(s) need formatting", needs_format);
+        ExitCode::from(1)
+    } else {
+        if check_only {
+            println!("ok: all files canonically formatted");
+        }
+        ExitCode::SUCCESS
+    }
+}
+
+fn cmd_clean() -> ExitCode {
+    let dir = Path::new("target/cxw");
+    if dir.exists() {
+        if let Err(e) = fs::remove_dir_all(dir) {
+            eprintln!("error: failed to remove '{}': {}", dir.display(), e);
+            return ExitCode::from(1);
+        }
+        println!("removed {}", dir.display());
+    } else {
+        println!("nothing to clean ({} does not exist)", dir.display());
+    }
+    ExitCode::SUCCESS
+}
+
+fn cmd_test(args: &[String]) -> ExitCode {
+    let mut files: Vec<String> = Vec::new();
+    let mut runtime_dir_opt: Option<&str> = None;
+
+    for arg in args {
+        if let Some(val) = arg.strip_prefix("--runtime-dir=") {
+            runtime_dir_opt = Some(val);
+        } else if arg.starts_with('-') {
+            eprintln!("error: unknown flag '{}'", arg);
+            return ExitCode::from(2);
+        } else {
+            files.push(arg.clone());
+        }
+    }
+
+    if files.is_empty() {
+        if let Ok(entries) = fs::read_dir("tests") {
+            for e in entries.flatten() {
+                let p = e.path();
+                if p.extension().is_some_and(|x| x == "cxw") {
+                    files.push(p.to_string_lossy().to_string());
+                }
+            }
+            files.sort();
+        }
+    }
+
+    if files.is_empty() {
+        eprintln!("error: no .cxw test files specified or found in ./tests");
+        return ExitCode::from(2);
+    }
+
+    let mut sources = SourceMap::new();
+    let mut all_diags = DiagnosticBag::new();
+    let mut module_inputs = Vec::new();
+    let mut discovered: Vec<(String, String, bool)> = Vec::new(); // (unit_alias, fn_name, is_bool)
+
+    for path in &files {
+        let content = match load_file(path) {
+            Ok(c) => c,
+            Err(msg) => {
+                eprintln!("error: {}", msg);
+                return ExitCode::from(1);
+            }
+        };
+        let src_id = sources.add(path, content);
+        let src_text = sources.get(src_id).content.clone();
+        let parsed = parse_source(src_id, &src_text);
+        all_diags.extend(parsed.diagnostics);
+        let unit_name = parsed
+            .program
+            .unit
+            .as_ref()
+            .map(|u| u.path.joined())
+            .unwrap_or_default();
+        let short_alias = unit_name.rsplit('.').next().unwrap_or("mod").to_string();
+
+        for item in &parsed.program.items {
+            if let TopItemKind::Op(op) = &item.kind {
+                if op.sig.name.name.starts_with("test_") && op.sig.params.is_empty() {
+                    let is_bool = matches!(
+                        op.sig.ret.as_ref().map(|t| &t.kind),
+                        Some(TypeExprKind::Named { path, .. }) if path.joined() == "bool"
+                    );
+                    discovered.push((short_alias.clone(), op.sig.name.name.clone(), is_bool));
+                }
+            }
+        }
+
+        module_inputs.push(ModuleInput {
+            fallback_name: path.clone(),
+            program: parsed.program,
+        });
+    }
+
+    if discovered.is_empty() {
+        eprintln!("error: no zero-arg 'op test_*()' functions discovered");
+        return ExitCode::from(1);
+    }
+
+    // Generate real CXW test harness calling every discovered test natively.
+    let mut harness = String::new();
+    harness.push_str("unit cxw.test_runner\n\n");
+    let mut used_units = std::collections::BTreeSet::new();
+    for path in &files {
+        if let Ok(content) = fs::read_to_string(path) {
+            for line in content.lines() {
+                let t = line.trim();
+                if let Some(u) = t.strip_prefix("unit ") {
+                    if used_units.insert(u.trim().to_string()) {
+                        harness.push_str(&format!("use {}\n", u.trim()));
+                    }
+                    break;
+                }
+            }
+        }
+    }
+    harness.push_str("\nop main() -> i32\n    var failures: i32 = 0\n");
+    for (unit_alias, fn_name, is_bool) in &discovered {
+        let call = format!("{}.{}()", unit_alias, fn_name);
+        if *is_bool {
+            harness.push_str(&format!(
+                "    when {}\n        println_text(\"PASS {}\")\n    else\n        println_text(\"FAIL {}\")\n        failures += 1\n",
+                call, fn_name, fn_name
+            ));
+        } else {
+            harness.push_str(&format!(
+                "    when {} == 0\n        println_text(\"PASS {}\")\n    else\n        println_text(\"FAIL {}\")\n        failures += 1\n",
+                call, fn_name, fn_name
+            ));
+        }
+    }
+    harness.push_str("    give failures\n");
+
+    let hid = sources.add("<cxw-test-harness>", harness.clone());
+    let hparsed = parse_source(hid, &harness);
+    all_diags.extend(hparsed.diagnostics);
+    module_inputs.push(ModuleInput {
+        fallback_name: "cxw.test_runner".into(),
+        program: hparsed.program,
+    });
+
+    if all_diags.has_errors() {
+        report_diags(&all_diags, &sources, false);
+        return ExitCode::from(1);
+    }
+
+    let resolved = resolve_modules(module_inputs);
+    all_diags.extend(resolved.diagnostics.clone());
+    let types = check_types(&resolved);
+    all_diags.extend(types.diagnostics.clone());
+    let effects = check_effects(&resolved, &types);
+    all_diags.extend(effects.diagnostics);
+    let memory = analyze_memory(&resolved, &types);
+    all_diags.extend(memory.diagnostics);
+    if all_diags.has_errors() {
+        report_diags(&all_diags, &sources, false);
+        return ExitCode::from(1);
+    }
+
+    let mut ir = lower_to_ir(&resolved, &types);
+    all_diags.extend(validate_ir(&ir));
+    optimize_module(&mut ir);
+    let cg = emit_assembly(&ir, TargetTriple::host(), false);
+    all_diags.extend(cg.diagnostics);
+    if all_diags.has_errors() {
+        report_diags(&all_diags, &sources, false);
+        return ExitCode::from(1);
+    }
+
+    let work_dir = env::temp_dir().join(format!("cxw_test_{}", std::process::id()));
+    let bin_path = work_dir.join("test_runner");
+    let link_res = link_artifact(&LinkConfig {
+        target: TargetTriple::host(),
+        emit: EmitKind::Exe,
+        profile: BuildProfile::Release,
+        output_path: bin_path.clone(),
+        work_dir,
+        runtime_dir: find_runtime_dir(runtime_dir_opt),
+        assembly: cg.assembly,
+        has_main: cg.has_main,
+    });
+    if link_res.diagnostics.has_errors() {
+        report_diags(&link_res.diagnostics, &sources, false);
+        return ExitCode::from(1);
+    }
+
+    match Command::new(&bin_path).output() {
+        Ok(out) => {
+            print!("{}", String::from_utf8_lossy(&out.stdout));
+            eprint!("{}", String::from_utf8_lossy(&out.stderr));
+            let failures = out.status.code().unwrap_or(1);
+            let passed = discovered.len().saturating_sub(failures as usize);
+            println!("test result: {} passed, {} failed", passed, failures);
+            if failures == 0 { ExitCode::SUCCESS } else { ExitCode::from(1) }
+        }
+        Err(e) => {
+            eprintln!("error: failed to run compiled tests: {}", e);
+            ExitCode::from(1)
+        }
+    }
 }
 
 fn find_runtime_dir(explicit: Option<&str>) -> PathBuf {
@@ -100,7 +379,6 @@ fn find_runtime_dir(explicit: Option<&str>) -> PathBuf {
         return cwd_rt;
     }
     if let Ok(exe) = env::current_exe() {
-        // target/debug/cxw -> ../../runtime
         if let Some(root) = exe.parent().and_then(|p| p.parent()).and_then(|p| p.parent()) {
             let candidate = root.join("runtime");
             if candidate.join("core_entry.s").exists() {
@@ -112,7 +390,7 @@ fn find_runtime_dir(explicit: Option<&str>) -> PathBuf {
 }
 
 fn cmd_compile(args: &[String], execute: bool) -> ExitCode {
-    let mut files: Vec<&str> = Vec::new();
+    let mut files: Vec<String> = Vec::new();
     let mut prog_args: Vec<&str> = Vec::new();
     let mut out_path: Option<PathBuf> = None;
     let mut emit = EmitKind::Exe;
@@ -167,20 +445,44 @@ fn cmd_compile(args: &[String], execute: bool) -> ExitCode {
             eprintln!("error: unknown flag '{}'", arg);
             return ExitCode::from(2);
         } else {
-            files.push(arg);
+            files.push(arg.to_string());
         }
         i += 1;
     }
 
+    // Auto-read cxw.toml when no source files are passed explicitly.
+    if files.is_empty() && Path::new("cxw.toml").exists() {
+        match Manifest::load(Path::new("cxw.toml")) {
+            Ok(m) => {
+                files.push(m.entry);
+                if let Some(ref t) = m.target {
+                    if let Some(parsed_t) = TargetTriple::parse(t) {
+                        target = parsed_t;
+                    }
+                }
+                if m.profile == "release" {
+                    profile = BuildProfile::Release;
+                }
+                if let Some(k) = EmitKind::parse(&m.emit) {
+                    emit = k;
+                }
+            }
+            Err(msg) => {
+                eprintln!("error: {}", msg);
+                return ExitCode::from(1);
+            }
+        }
+    }
+
     if files.is_empty() {
-        eprintln!("error: missing source file path");
+        eprintln!("error: missing source file path (and no cxw.toml found)");
         return ExitCode::from(2);
     }
 
     let mut sources = SourceMap::new();
     let mut all_diags = DiagnosticBag::new();
     let mut module_inputs = Vec::new();
-    for &path in &files {
+    for path in &files {
         let content = match load_file(path) {
             Ok(c) => c,
             Err(msg) => {
@@ -193,7 +495,7 @@ fn cmd_compile(args: &[String], execute: bool) -> ExitCode {
         let parsed = parse_source(src_id, &src_text);
         all_diags.extend(parsed.diagnostics);
         module_inputs.push(ModuleInput {
-            fallback_name: path.to_string(),
+            fallback_name: path.clone(),
             program: parsed.program,
         });
     }
@@ -236,7 +538,7 @@ fn cmd_compile(args: &[String], execute: bool) -> ExitCode {
         return ExitCode::from(1);
     }
 
-    let stem = Path::new(files[0])
+    let stem = Path::new(&files[0])
         .file_stem()
         .and_then(|s| s.to_str())
         .unwrap_or("cxw_out");
@@ -294,10 +596,7 @@ fn cmd_compile(args: &[String], execute: bool) -> ExitCode {
     }
 
     match Command::new(&link_res.artifact).args(&prog_args).status() {
-        Ok(status) => {
-            let code = status.code().unwrap_or(1) as u8;
-            ExitCode::from(code)
-        }
+        Ok(status) => ExitCode::from(status.code().unwrap_or(1) as u8),
         Err(e) => {
             eprintln!("error: failed to execute '{}': {}", link_res.artifact.display(), e);
             ExitCode::from(1)

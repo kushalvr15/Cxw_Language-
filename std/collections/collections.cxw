@@ -1,0 +1,32 @@
+unit std.collections
+
+pub shape Pair[A, B]
+    pub first: A
+    pub second: B
+
+pub op ring_next(cursor: i64, capacity: i64) -> i64
+    when capacity <= 0
+        give 0
+    give (cursor + 1) % capacity
+
+pub op ring_prev(cursor: i64, capacity: i64) -> i64
+    when capacity <= 0
+        give 0
+    give (cursor + capacity - 1) % capacity
+
+pub op grow_capacity(current: i64) -> i64
+    when current < 8
+        give 8
+    give current * 2
+
+pub op in_bounds(index: i64, len: i64) -> bool
+    give index >= 0 and index < len
+
+pub op clamp_index(index: i64, len: i64) -> i64
+    when len <= 0
+        give 0
+    when index < 0
+        give 0
+    when index >= len
+        give len - 1
+    give index

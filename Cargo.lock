@@ -25,12 +25,14 @@ dependencies = [
  "cxw-backend",
  "cxw-diagnostics",
  "cxw-effects",
+ "cxw-fmt",
  "cxw-ir",
  "cxw-lexer",
  "cxw-linker",
  "cxw-memory",
  "cxw-optimizer",
  "cxw-parser",
+ "cxw-pkg",
  "cxw-resolver",
  "cxw-types",
 ]
@@ -49,6 +51,10 @@ dependencies = [
  "cxw-resolver",
  "cxw-types",
 ]
+
+[[package]]
+name = "cxw-fmt"
+version = "0.1.0"
 
 [[package]]
 name = "cxw-ir"
@@ -116,6 +122,10 @@ dependencies = [
  "cxw-diagnostics",
  "cxw-lexer",
 ]
+
+[[package]]
+name = "cxw-pkg"
+version = "0.1.0"
 
 [[package]]
 name = "cxw-resolver"

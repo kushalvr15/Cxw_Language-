@@ -1,0 +1,34 @@
+unit examples.p5_tests
+
+use std.core
+use std.math
+use std.collections
+use std.os
+use std.net
+use std.data
+use std.concurrency
+
+pub op test_math_gcd_lcm() -> bool
+    give math.gcd(48, 18) == 6 and math.lcm(12, 18) == 36
+
+pub op test_math_primes_and_sqrt() -> bool
+    give math.is_prime(97) and (!math.is_prime(91)) and math.isqrt(144) == 12
+
+pub op test_core_clamp_abs() -> bool
+    give core.clamp_i64(-5, 0, 10) == 0 and core.abs_i64(-42) == 42
+
+pub op test_collections_ring() -> bool
+    give collections.ring_next(3, 4) == 0 and collections.ring_prev(0, 4) == 3
+
+pub op test_os_permissions() -> bool
+    bind mask: i64 = os.grant_perm(os.PERM_READ, os.PERM_WRITE)
+    give os.has_perm(mask, os.PERM_WRITE) and (!os.has_perm(mask, os.PERM_NET))
+
+pub op test_net_http_and_ports() -> bool
+    give net.is_valid_port(443) and net.is_privileged_port(80) and net.is_http_ok(200) and net.is_http_server_err(503)
+
+pub op test_data_alignment() -> bool
+    give data.align_up(19, 8) == 24 and data.is_aligned(24, 8)
+
+pub op test_concurrency_backoff() -> bool
+    give concurrency.backoff_delay(3, 10, 50) == 50 and concurrency.chunk_count(10, 3) == 4

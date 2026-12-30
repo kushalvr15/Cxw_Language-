@@ -48,8 +48,13 @@ DiagnosticBag (Human & JSON rendering)
 - `compiler/linker` (`cxw-linker`): orchestrates host `as`, `ar`, and `ld` to produce `.s`, `.o`, `.a`, `.so`, and standalone static ELF64 executables (`-static -nostdlib`).
 - `runtime/`: modular freestanding x86-64 Linux syscall runtime (`core_entry.s`, `memory/arena.s`, `allocator/heap.s`, `filesystem/io.s`, `foreign/lease.s`) — zero libc, zero Rust runtime, zero Python.
 
-## Planned Stages (Phases 5–8)
-- **Phase 5**: Native standard library, concurrency runtime, `cxw.toml` package manager, `fmt`, `test`.
+### Phase 5 — Standard Library & Developer Ecosystem (Implemented)
+- `std/`: 8 native `.cxw` modules (`core`, `math`, `collections`, `io`, `os`, `net`, `data`, `concurrency`) compiled directly with CXW's freestanding native backend. (Raw kernel socket/TLS and OS thread-pool syscalls remain future runtime expansions.)
+- `tools/package_manager` (`cxw-pkg`): first-party `cxw.toml` parser/validator/serializer, safe path validation, FIPS 180-4 SHA-256 digesting, `DEFAULT_VRAM_POOL_MB = 6144`, and `scaffold_project` (`cxw new`).
+- `tools/formatter` (`cxw-fmt`): canonical 4-space LF formatter with `--check` mode and verbatim triple-quote handling.
+- Native `cxw test` runner: discovers `pub op test_*() -> bool|i32`, generates a native CXW harness, compiles with the freestanding backend, executes, and reports exact pass/fail counts.
+
+## Planned Stages (Phases 6–8)
 - **Phase 6**: Universal foreign-library import, Level A/B/C interop & conversion (`converted/`), `cxw bind`, security/license checks (zero Python).
 - **Phase 7**: GPU abstraction, `vram_pool` (6144 MB default budget), graphics/ECS, tensors & AI primitives.
 - **Phase 8**: Self-hosted CXW compiler bootstrap (`Stage-0 → Stage-1 → Stage-2`).

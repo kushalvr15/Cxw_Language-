@@ -21,3 +21,5 @@ cxw-ir = { path = "../../compiler/ir" }
 cxw-optimizer = { path = "../../compiler/optimizer" }
 cxw-backend = { path = "../../compiler/backend" }
 cxw-linker = { path = "../../compiler/linker" }
+cxw-pkg = { path = "../../tools/package_manager" }
+cxw-fmt = { path = "../../tools/formatter" }

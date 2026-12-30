@@ -1,0 +1,28 @@
+unit std.data
+
+pub const CODEC_RAW: i64 = 0
+pub const CODEC_JSON: i64 = 1
+pub const CODEC_XML: i64 = 2
+pub const CODEC_LZ4: i64 = 3
+
+pub op fnv1a_step(hash: i64, byte_val: i64) -> i64
+    bind xored: i64 = hash ^ (byte_val & 255)
+    give xored * 1099511628211
+
+pub op frame_size(payload_len: i64, header_len: i64) -> i64
+    when payload_len < 0 or header_len < 0
+        give 0
+    give payload_len + header_len
+
+pub op is_aligned(offset: i64, align: i64) -> bool
+    when align <= 0
+        give false
+    give (offset % align) == 0
+
+pub op align_up(offset: i64, align: i64) -> i64
+    when align <= 1
+        give offset
+    bind rem: i64 = offset % align
+    when rem == 0
+        give offset
+    give offset + (align - rem)

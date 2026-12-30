@@ -1,0 +1,27 @@
+unit std.concurrency
+
+pub const TASK_PENDING: i64 = 0
+pub const TASK_RUNNING: i64 = 1
+pub const TASK_DONE: i64 = 2
+pub const TASK_FAILED: i64 = 3
+
+pub op is_terminal_state(state: i64) -> bool
+    give state == TASK_DONE or state == TASK_FAILED
+
+pub op chunk_count(total_items: i64, workers: i64) -> i64
+    when total_items <= 0 or workers <= 0
+        give 0
+    give (total_items + workers - 1) / workers
+
+pub op backoff_delay(attempt: i64, base_ms: i64, max_ms: i64) -> i64
+    var delay: i64 = base_ms
+    var i: i64 = 0
+    loop while i < attempt and delay < max_ms
+        delay *= 2
+        i += 1
+    when delay > max_ms
+        give max_ms
+    give delay
+
+pub op channel_is_full(count: i64, capacity: i64) -> bool
+    give capacity > 0 and count >= capacity

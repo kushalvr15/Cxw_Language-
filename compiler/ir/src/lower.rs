@@ -8,6 +8,13 @@ use cxw_resolver::{ResolvedProgram, SymbolKind};
 use cxw_types::{FloatTy, IntTy, Ty, TypeTable};
 use std::collections::BTreeMap;
 
+#[derive(Debug, Clone)]
+enum ConstVal {
+    Int(i128),
+    Bool(bool),
+    Text(String),
+}
+
 /// Lowers all modules in a [`ResolvedProgram`] into a single deterministic [`IrModule`].
 pub fn lower_to_ir(resolved: &ResolvedProgram, types: &TypeTable) -> IrModule {
     let mut functions = Vec::new();
@@ -15,6 +22,30 @@ pub fn lower_to_ir(resolved: &ResolvedProgram, types: &TypeTable) -> IrModule {
     // Process modules in deterministic sorted order by unit name.
     let mut mod_ids: Vec<_> = resolved.module_by_name.values().copied().collect();
     mod_ids.sort_by_key(|m| &resolved.module(*m).name);
+
+    // Pre-collect compile-time constant values so cross-module `mod.CONST` lowers accurately.
+    let mut const_vals: BTreeMap<cxw_resolver::SymbolId, ConstVal> = BTreeMap::new();
+    for &mid in &mod_ids {
+        for item in &resolved.module(mid).program.items {
+            if let TopItemKind::Const(c) = &item.kind {
+                if let Some(sym) = resolved.lookup_ref(c.name.span) {
+                    let cv = match &c.value.kind {
+                        ExprKind::Int { raw, .. } => raw.parse::<i128>().ok().map(ConstVal::Int),
+                        ExprKind::Unary { op: UnaryOp::Neg, expr: inner } => match &inner.kind {
+                            ExprKind::Int { raw, .. } => raw.parse::<i128>().ok().map(|n| ConstVal::Int(-n)),
+                            _ => None,
+                        },
+                        ExprKind::Bool(b) => Some(ConstVal::Bool(*b)),
+                        ExprKind::Text(s) => Some(ConstVal::Text(s.clone())),
+                        _ => None,
+                    };
+                    if let Some(val) = cv {
+                        const_vals.insert(sym, val);
+                    }
+                }
+            }
+        }
+    }
 
     for mid in mod_ids {
         let module = resolved.module(mid);
@@ -27,6 +58,7 @@ pub fn lower_to_ir(resolved: &ResolvedProgram, types: &TypeTable) -> IrModule {
                         false,
                         resolved,
                         types,
+                        &const_vals,
                     );
                     functions.push(builder.lower_op(op));
                 }
@@ -38,6 +70,7 @@ pub fn lower_to_ir(resolved: &ResolvedProgram, types: &TypeTable) -> IrModule {
                                 false,
                                 resolved,
                                 types,
+                                &const_vals,
                             );
                             functions.push(builder.lower_op(op));
                         }
@@ -49,6 +82,7 @@ pub fn lower_to_ir(resolved: &ResolvedProgram, types: &TypeTable) -> IrModule {
                         true,
                         resolved,
                         types,
+                        &const_vals,
                     );
                     functions.push(builder.lower_gpu_kernel(k));
                 }
@@ -116,6 +150,7 @@ struct FnBuilder<'a> {
     is_gpu_kernel: bool,
     resolved: &'a ResolvedProgram,
     types: &'a TypeTable,
+    const_vals: &'a BTreeMap<cxw_resolver::SymbolId, ConstVal>,
     blocks: Vec<BasicBlock>,
     cur_bb: BlockId,
     next_val: u32,
@@ -127,7 +162,13 @@ struct FnBuilder<'a> {
 }
 
 impl<'a> FnBuilder<'a> {
-    fn new(name: String, is_gpu_kernel: bool, resolved: &'a ResolvedProgram, types: &'a TypeTable) -> Self {
+    fn new(
+        name: String,
+        is_gpu_kernel: bool,
+        resolved: &'a ResolvedProgram,
+        types: &'a TypeTable,
+        const_vals: &'a BTreeMap<cxw_resolver::SymbolId, ConstVal>,
+    ) -> Self {
         let entry = BasicBlock {
             id: BlockId(0),
             label: "entry".into(),
@@ -139,6 +180,7 @@ impl<'a> FnBuilder<'a> {
             is_gpu_kernel,
             resolved,
             types,
+            const_vals,
             blocks: vec![entry],
             cur_bb: BlockId(0),
             next_val: 0,
@@ -601,6 +643,13 @@ impl<'a> FnBuilder<'a> {
                     } else {
                         val
                     }
+                } else if let Some(sym) = self.resolved.lookup_ref(expr.span) {
+                    match self.const_vals.get(&sym) {
+                        Some(ConstVal::Int(n)) => self.emit(ir_ty, IrOp::ConstInt(*n), loc),
+                        Some(ConstVal::Bool(b)) => self.emit(IrType::Bool, IrOp::ConstBool(*b), loc),
+                        Some(ConstVal::Text(s)) => self.emit(IrType::Text, IrOp::ConstText(s.clone()), loc),
+                        None => self.emit(ir_ty, IrOp::ConstInt(0), loc),
+                    }
                 } else {
                     self.emit(ir_ty, IrOp::ConstInt(0), loc)
                 }
@@ -709,8 +758,13 @@ impl<'a> FnBuilder<'a> {
                 }
             }
             ExprKind::Field { target, field } => {
-                if self.resolved.lookup_ref(expr.span).is_some() {
-                    return self.emit(ir_ty, IrOp::ConstInt(0), loc);
+                if let Some(sym) = self.resolved.lookup_ref(expr.span) {
+                    return match self.const_vals.get(&sym) {
+                        Some(ConstVal::Int(n)) => self.emit(ir_ty, IrOp::ConstInt(*n), loc),
+                        Some(ConstVal::Bool(b)) => self.emit(IrType::Bool, IrOp::ConstBool(*b), loc),
+                        Some(ConstVal::Text(s)) => self.emit(IrType::Text, IrOp::ConstText(s.clone()), loc),
+                        None => self.emit(ir_ty, IrOp::ConstInt(0), loc),
+                    };
                 }
                 let base = self.lower_expr(target);
                 self.emit(IrType::Ptr(Box::new(ir_ty)), IrOp::FieldAddr { base, field: field.name.clone() }, loc)

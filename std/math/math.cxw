@@ -1,0 +1,81 @@
+unit std.math
+
+pub op gcd(a: i64, b: i64) -> i64
+    var x: i64 = a
+    var y: i64 = b
+    when x < 0
+        x = -x
+    when y < 0
+        y = -y
+    loop while y != 0
+        bind t: i64 = x % y
+        x = y
+        y = t
+    give x
+
+pub op lcm(a: i64, b: i64) -> i64
+    when a == 0 or b == 0
+        give 0
+    bind g: i64 = gcd(a, b)
+    give (a / g) * b
+
+pub op pow_i64(base: i64, exp: i64) -> i64
+    var result: i64 = 1
+    var i: i64 = 0
+    loop while i < exp
+        result *= base
+        i += 1
+    give result
+
+pub op isqrt(n: i64) -> i64
+    when n <= 0
+        give 0
+    var x: i64 = n
+    var y: i64 = (x + 1) / 2
+    loop while y < x
+        x = y
+        y = (x + n / x) / 2
+    give x
+
+pub op is_prime(n: i64) -> bool
+    when n < 2
+        give false
+    when n == 2
+        give true
+    when (n % 2) == 0
+        give false
+    var d: i64 = 3
+    loop while (d * d) <= n
+        when (n % d) == 0
+            give false
+        d += 2
+    give true
+
+pub op factorial(n: i64) -> i64
+    var acc: i64 = 1
+    var i: i64 = 2
+    loop while i <= n
+        acc *= i
+        i += 1
+    give acc
+
+pub op fib(n: i64) -> i64
+    when n <= 1
+        give n
+    var a: i64 = 0
+    var b: i64 = 1
+    var i: i64 = 2
+    loop while i <= n
+        bind next: i64 = a + b
+        a = b
+        b = next
+        i += 1
+    give b
+
+pub op sum_range(start: i64, end_incl: i64) -> i64
+    var total: i64 = 0
+    var i: i64 = start
+    loop while i <= end_incl
+        total += i
+        i += 1
+    give total

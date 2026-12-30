@@ -1,0 +1,26 @@
+unit std.net
+
+pub const PROTO_TCP: i64 = 1
+pub const PROTO_UDP: i64 = 2
+pub const PROTO_HTTP: i64 = 3
+pub const PROTO_WS: i64 = 4
+pub const PROTO_TLS: i64 = 5
+pub const PROTO_DNS: i64 = 6
+
+pub op is_valid_port(port: i64) -> bool
+    give port >= 1 and port <= 65535
+
+pub op is_privileged_port(port: i64) -> bool
+    give port >= 1 and port <= 1023
+
+pub op is_http_ok(status: i64) -> bool
+    give status >= 200 and status <= 299
+
+pub op is_http_redirect(status: i64) -> bool
+    give status >= 300 and status <= 399
+
+pub op is_http_client_err(status: i64) -> bool
+    give status >= 400 and status <= 499
+
+pub op is_http_server_err(status: i64) -> bool
+    give status >= 500 and status <= 599

@@ -13,6 +13,8 @@ members = [
     "compiler/optimizer",
     "compiler/backend",
     "compiler/linker",
+    "tools/package_manager",
+    "tools/formatter",
     "tools/cli",
 ]
 

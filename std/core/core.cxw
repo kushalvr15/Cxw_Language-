@@ -1,0 +1,35 @@
+unit std.core
+
+pub const CXW_STD_VERSION: text = "0.5.0"
+
+pub op min_i64(a: i64, b: i64) -> i64
+    when a < b
+        give a
+    give b
+
+pub op max_i64(a: i64, b: i64) -> i64
+    when a > b
+        give a
+    give b
+
+pub op abs_i64(x: i64) -> i64
+    when x < 0
+        give -x
+    give x
+
+pub op sign_i64(x: i64) -> i64
+    when x < 0
+        give -1
+    else when x > 0
+        give 1
+    give 0
+
+pub op clamp_i64(x: i64, lo: i64, hi: i64) -> i64
+    when x < lo
+        give lo
+    else when x > hi
+        give hi
+    give x
+
+pub op is_even(x: i64) -> bool
+    give (x % 2) == 0
