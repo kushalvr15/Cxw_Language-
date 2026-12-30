@@ -1,0 +1,232 @@
+-- Comprehensive Pure CXW Test Suite for Verdant Chronicles 3D RPG
+-- Verifies: 3D math, player movement & wall/pillar collision accuracy, combat cone & damage,
+-- monster head drops & level-up, Adventurers' Guild bounty payout & rank promotion,
+-- Timberhearth Inn food/rest purchases, Ironwood Smithy sword buy/upgrade & training,
+-- Story chapters, offline save/load checksum integrity, and 16:9 3D BMP rendering.
+unit game.tests
+
+use game.math3d
+use game.state
+use game.world
+use game.combat
+use game.economy
+use game.renderer3d
+
+pub op test_math3d_accuracy() -> bool
+    bind s0: i64 = math3d.sin_mdeg_mm(0)
+    bind c0: i64 = math3d.cos_mdeg_mm(0)
+    bind s90: i64 = math3d.sin_mdeg_mm(90000)
+    bind c90: i64 = math3d.cos_mdeg_mm(90000)
+    when math3d.abs_i64(s0) > 2 or math3d.abs_i64(c0 - 1000) > 2
+        give false
+    when math3d.abs_i64(s90 - 1000) > 2 or math3d.abs_i64(c90) > 2
+        give false
+    bind sq: i64 = (math3d.sqrt_f64(144.0) * 1000.0) as i64
+    when math3d.abs_i64(sq - 12000) > 2
+        give false
+    when math3d.isqrt_i64(25000000) != 5000
+        give false
+    give true
+
+pub op test_player_movement_and_collision() -> bool
+    bind st: i64 = state.state_new()
+    -- Spawn at Verdant Falls (0, 0), facing +Z (0 deg)
+    when state.gs_get(st, state.S_PX) != 0 or state.gs_get(st, state.S_PZ) != 0
+        state.state_free(st)
+        give false
+    -- Move forward 2.5m along +Z
+    combat.move_player(st, 2500, 0)
+    when math3d.abs_i64(state.gs_get(st, state.S_PZ) - 2500) > 10 or math3d.abs_i64(state.gs_get(st, state.S_PX)) > 10
+        state.state_free(st)
+        give false
+    -- Turn 90 deg right (+X) and move 3.0m
+    combat.turn_player(st, 90000)
+    combat.move_player(st, 3000, 0)
+    when math3d.abs_i64(state.gs_get(st, state.S_PX) - 3000) > 20
+        state.state_free(st)
+        give false
+    -- Verify boundary clamping against outer wall in Dungeon F1
+    world.enter_zone(st, state.ZONE_DUNGEON_1, 7800, 2000, 90000)
+    combat.move_player(st, 2000, 0)
+    when state.gs_get(st, state.S_PX) > 8200
+        state.state_free(st)
+        give false
+    -- Verify pillar collision accuracy (pillar at (5000, 4500), radius 700 + 420)
+    when world.is_blocked(state.ZONE_DUNGEON_1, 5000, 4500) == false
+        state.state_free(st)
+        give false
+    -- Verify jump & gravity return smoothly to ground
+    combat.jump_player(st)
+    when state.gs_get(st, state.S_ON_GROUND) != 0
+        state.state_free(st)
+        give false
+    var t: i64 = 0
+    loop while t < 10
+        combat.step_world(st)
+        t += 1
+    when state.gs_get(st, state.S_ON_GROUND) != 1 or state.gs_get(st, state.S_PY) != 1600
+        state.state_free(st)
+        give false
+    state.state_free(st)
+    give true
+
+pub op test_combat_cone_head_drop_and_levelup() -> bool
+    bind st: i64 = state.state_new()
+    -- Clear and spawn a single Moss Goblin directly ahead at (0, 2200)
+    state.clear_all_mobs(st)
+    state.spawn_mob(st, 0, state.MOB_GOBLIN, state.ZONE_FALLS, 0, 2200)
+    state.gs_set(st, state.S_PX, 0)
+    state.gs_set(st, state.S_PZ, 0)
+    state.gs_set(st, state.S_YAW, 180000)
+    -- Facing away: MUST miss!
+    bind miss_hit: bool = combat.player_attack(st, 1)
+    when miss_hit
+        state.state_free(st)
+        give false
+    -- Turn to face monster directly (+Z = 0 deg): MUST hit accurately!
+    state.gs_set(st, state.S_YAW, 0)
+    state.gs_set(st, state.S_STAM, 100)
+    bind good_hit: bool = combat.player_attack(st, 2)
+    when good_hit == false or state.gs_get(st, state.S_LAST_HIT_DMG) <= 0
+        state.state_free(st)
+        give false
+    -- Finish goblin with another slash
+    state.gs_set(st, state.S_STAM, 100)
+    combat.player_attack(st, 1)
+    when state.gs_get(st, state.S_HEAD_GOBLIN) != 1 or state.gs_get(st, state.S_KILLS) != 1
+        state.state_free(st)
+        give false
+    -- Verify level up from XP award
+    bind did_lvl: bool = combat.award_xp(st, 100)
+    when did_lvl == false or state.gs_get(st, state.S_LEVEL) != 2 or state.gs_get(st, state.S_MAX_HP) != 120
+        state.state_free(st)
+        give false
+    state.state_free(st)
+    give true
+
+pub op test_parry_and_monster_ai_telegraph() -> bool
+    bind st: i64 = state.state_new()
+    state.clear_all_mobs(st)
+    state.spawn_mob(st, 0, state.MOB_GOBLIN, state.ZONE_FALLS, 0, 1800)
+    state.mob_set(st, 0, state.M_CD, 0)
+    state.mob_set(st, 0, state.M_TELEGRAPH, 1)
+    state.gs_set(st, state.S_PX, 0)
+    state.gs_set(st, state.S_PZ, 0)
+    bind hp_before: i64 = state.gs_get(st, state.S_HP)
+    -- Active parry deflects incoming strike to 0 damage!
+    combat.parry_stance(st)
+    combat.step_world(st)
+    when state.gs_get(st, state.S_HP) != hp_before or state.gs_get(st, state.S_LAST_TAKEN_DMG) != 0
+        state.state_free(st)
+        give false
+    -- Without parry, monster deals damage accurately
+    state.mob_set(st, 0, state.M_CD, 0)
+    state.mob_set(st, 0, state.M_TELEGRAPH, 1)
+    state.gs_set(st, state.S_PARRY_TICKS, 0)
+    combat.step_world(st)
+    when state.gs_get(st, state.S_HP) >= hp_before
+        state.state_free(st)
+        give false
+    state.state_free(st)
+    give true
+
+pub op test_guild_inn_smithy_training_and_story() -> bool
+    bind st: i64 = state.state_new()
+    -- Ch.1 -> Ch.2 with Mira oath choice
+    economy.talk_to_mira(st, 2)
+    when state.gs_get(st, state.S_CHAPTER) != 2 or state.gs_get(st, state.S_GOLD) != 55
+        state.state_free(st)
+        give false
+    -- Collect 2 goblin heads + 1 wolf head -> submit to Guild!
+    combat.add_monster_head(st, state.MOB_GOBLIN)
+    combat.add_monster_head(st, state.MOB_GOBLIN)
+    combat.add_monster_head(st, state.MOB_WOLF)
+    bind payout: i64 = economy.submit_monster_heads(st)
+    -- Exact bounty: 2*25 + 40 = 90g; gold = 55 + 90 = 145g; rep = 55 -> E-Rank Scout!
+    when payout != 90 or state.gs_get(st, state.S_GOLD) != 145 or state.total_heads(st) != 0
+        state.state_free(st)
+        give false
+    when state.gs_get(st, state.S_GUILD_RANK) != 1 or state.gs_get(st, state.S_DUNGEON_KEY) != 1 or state.gs_get(st, state.S_CHAPTER) != 3
+        state.state_free(st)
+        give false
+
+    -- Timberhearth Inn: spend gold on food (Roasted Boar 35g)
+    state.gs_set(st, state.S_HP, 40)
+    state.gs_set(st, state.S_HUNGER, 20)
+    when economy.buy_inn_item(st, 3) == false
+        state.state_free(st)
+        give false
+    when state.gs_get(st, state.S_GOLD) != 110 or state.gs_get(st, state.S_HP) != 100 or state.gs_get(st, state.S_HUNGER) != 85
+        state.state_free(st)
+        give false
+
+    -- Ironwood Smithy: buy Iron Broadsword (80g) + upgrade? (only 30g left, so upgrade costs 55g -> must reject!)
+    when economy.buy_weapon(st, 1) == false
+        state.state_free(st)
+        give false
+    when state.gs_get(st, state.S_WEAPON_TIER) != 1 or state.gs_get(st, state.S_GOLD) != 30
+        state.state_free(st)
+        give false
+    when economy.upgrade_sword(st)
+        state.state_free(st)
+        give false
+
+    -- Training Yard: Train STR (15g) -> 15g left, STR +3!
+    bind old_str: i64 = state.gs_get(st, state.S_STR)
+    when economy.train_hero(st, 1) == false
+        state.state_free(st)
+        give false
+    when state.gs_get(st, state.S_STR) != (old_str + 3) or state.gs_get(st, state.S_GOLD) != 15
+        state.state_free(st)
+        give false
+
+    -- Now earn more gold & verify sword upgrade succeeds
+    state.gs_set(st, state.S_GOLD, 100)
+    when economy.upgrade_sword(st) == false or state.gs_get(st, state.S_WEAPON_UPG) != 1
+        state.state_free(st)
+        give false
+    state.state_free(st)
+    give true
+
+pub op test_offline_save_load_integrity() -> bool
+    bind st: i64 = state.state_new()
+    state.gs_set(st, state.S_GOLD, 777)
+    state.gs_set(st, state.S_LEVEL, 5)
+    state.gs_set(st, state.S_HEAD_GOLEM, 2)
+    state.gs_set(st, state.S_WEAPON_TIER, 3)
+    when state.save_game(st, "/tmp/vc_test_save.dat") == false
+        state.state_free(st)
+        give false
+    bind st2: i64 = state.state_new()
+    when state.load_game(st2, "/tmp/vc_test_save.dat") == false
+        state.state_free(st)
+        state.state_free(st2)
+        give false
+    bind match_ok: bool = state.gs_get(st2, state.S_GOLD) == 777 and state.gs_get(st2, state.S_LEVEL) == 5 and state.gs_get(st2, state.S_HEAD_GOLEM) == 2 and state.gs_get(st2, state.S_WEAPON_TIER) == 3
+    state.state_free(st)
+    state.state_free(st2)
+    give match_ok
+
+pub op test_3d_bmp_renderer_output() -> bool
+    bind st: i64 = state.state_new()
+    world.enter_zone(st, state.ZONE_FALLS, 0, 0, 0)
+    when renderer3d.render_bmp_frame(st, "/tmp/vc_test_frame.bmp", 160, 90) == false
+        state.state_free(st)
+        give false
+    -- Verify BMP magic 'BM' and exact dimensions 160x90
+    bind pbuf: i64 = math3d.cstr_new("/tmp/vc_test_frame.bmp")
+    bind fd: i64 = rt_open_read(pbuf)
+    rt_heap_free(pbuf)
+    when fd < 0
+        state.state_free(st)
+        give false
+    bind hdr: i64 = rt_heap_alloc(64)
+    bind got: i64 = rt_read(fd, hdr, 54)
+    rt_close(fd)
+    bind b0: i64 = rt_load_u8(hdr, 0)
+    bind b1: i64 = rt_load_u8(hdr, 1)
+    bind w: i64 = rt_load_u8(hdr, 18) + (rt_load_u8(hdr, 19) << 8)
+    bind h: i64 = rt_load_u8(hdr, 22) + (rt_load_u8(hdr, 23) << 8)
+    rt_heap_free(hdr)
+    state.state_free(st)
+    give got == 54 and b0 == 66 and b1 == 77 and w == 160 and h == 90

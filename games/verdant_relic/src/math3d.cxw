@@ -1,0 +1,236 @@
+-- Pure CXW 3D Math Library (SSE2 f64 + deterministic fixed-point i64 helpers).
+-- Zero libc, zero external libraries, zero Python.
+unit game.math3d
+
+pub const SCALE: i64 = 1000
+pub const FULL_CIRCLE_MDEG: i64 = 360000
+
+-- Absolute values
+pub op abs_i64(x: i64) -> i64
+    when x < 0
+        give 0 - x
+    give x
+
+pub op abs_f64(x: f64) -> f64
+    when x < 0.0
+        give 0.0 - x
+    give x
+
+-- Clamps
+pub op clamp_i64(v: i64, lo: i64, hi: i64) -> i64
+    when v < lo
+        give lo
+    when v > hi
+        give hi
+    give v
+
+pub op clamp_f64(v: f64, lo: f64, hi: f64) -> f64
+    when v < lo
+        give lo
+    when v > hi
+        give hi
+    give v
+
+pub op min_f64(a: f64, b: f64) -> f64
+    when a < b
+        give a
+    give b
+
+pub op max_f64(a: f64, b: f64) -> f64
+    when a > b
+        give a
+    give b
+
+pub op lerp_f64(a: f64, b: f64, t: f64) -> f64
+    give a + (b - a) * t
+
+pub op smoothstep_f64(edge0: f64, edge1: f64, x: f64) -> f64
+    bind span: f64 = edge1 - edge0
+    when span <= 0.000001
+        give 0.0
+    bind t: f64 = clamp_f64((x - edge0) / span, 0.0, 1.0)
+    give t * t * (3.0 - 2.0 * t)
+
+pub op floor_f64(x: f64) -> f64
+    bind i: i64 = x as i64
+    bind fi: f64 = i as f64
+    when fi > x
+        give fi - 1.0
+    give fi
+
+pub op fract_f64(x: f64) -> f64
+    give x - floor_f64(x)
+
+-- Newton-Raphson square root (f64)
+pub op sqrt_f64(x: f64) -> f64
+    when x <= 0.0
+        give 0.0
+    var g: f64 = x
+    when g < 1.0
+        g = 1.0
+    var i: i64 = 0
+    loop while i < 10
+        g = 0.5 * (g + x / g)
+        i += 1
+    give g
+
+-- Integer square root (exact floor sqrt)
+pub op isqrt_i64(n: i64) -> i64
+    when n <= 0
+        give 0
+    var x: i64 = n
+    var y: i64 = (x + 1) / 2
+    loop while y < x
+        x = y
+        y = (x + n / x) / 2
+    give x
+
+-- Wrap angle in radians to [-PI, PI]
+pub op wrap_rad(a: f64) -> f64
+    bind pi: f64 = 3.141592653589793
+    bind two_pi: f64 = 6.283185307179586
+    var x: f64 = a
+    loop while x > pi
+        x = x - two_pi
+    loop while x < (0.0 - pi)
+        x = x + two_pi
+    give x
+
+-- Fast accurate sin(x) using 9th-order Taylor polynomial after range reduction to [-PI/2, PI/2]
+pub op sin_f64(angle: f64) -> f64
+    bind pi: f64 = 3.141592653589793
+    bind half_pi: f64 = 1.5707963267948966
+    var x: f64 = wrap_rad(angle)
+    when x > half_pi
+        x = pi - x
+    when x < (0.0 - half_pi)
+        x = (0.0 - pi) - x
+    bind x2: f64 = x * x
+    bind x3: f64 = x2 * x
+    bind x5: f64 = x3 * x2
+    bind x7: f64 = x5 * x2
+    bind x9: f64 = x7 * x2
+    give x - (x3 / 6.0) + (x5 / 120.0) - (x7 / 5040.0) + (x9 / 362880.0)
+
+pub op cos_f64(angle: f64) -> f64
+    give sin_f64(angle + 1.5707963267948966)
+
+pub op deg_to_rad(deg: f64) -> f64
+    give deg * 0.017453292519943295
+
+pub op mdeg_to_rad(mdeg: i64) -> f64
+    give ((mdeg as f64) / 1000.0) * 0.017453292519943295
+
+-- Integer millidegree wrap to [0, 359999]
+pub op wrap_mdeg(mdeg: i64) -> i64
+    var a: i64 = mdeg % FULL_CIRCLE_MDEG
+    when a < 0
+        a = a + FULL_CIRCLE_MDEG
+    give a
+
+-- Fixed-point sin/cos returning value scaled by 1000
+pub op sin_mdeg_mm(mdeg: i64) -> i64
+    give (sin_f64(mdeg_to_rad(mdeg)) * 1000.0) as i64
+
+pub op cos_mdeg_mm(mdeg: i64) -> i64
+    give (cos_f64(mdeg_to_rad(mdeg)) * 1000.0) as i64
+
+-- Deterministic hash noise in [0.0, 1.0] for procedural terrain, foliage, stone, clouds
+pub op hash2_i64(ix: i64, iz: i64) -> i64
+    var h: i64 = (ix * 374761393) + (iz * 668265263)
+    h = (h ^ (h >> 13)) * 1274126177
+    h = h ^ (h >> 16)
+    when h < 0
+        h = 0 - h
+    give h % 10000
+
+pub op hash2_f64(ix: i64, iz: i64) -> f64
+    give (hash2_i64(ix, iz) as f64) / 10000.0
+
+pub op value_noise2(x: f64, z: f64) -> f64
+    bind fx: f64 = floor_f64(x)
+    bind fz: f64 = floor_f64(z)
+    bind ix: i64 = fx as i64
+    bind iz: i64 = fz as i64
+    bind tx: f64 = x - fx
+    bind tz: f64 = z - fz
+    bind ux: f64 = tx * tx * (3.0 - 2.0 * tx)
+    bind uz: f64 = tz * tz * (3.0 - 2.0 * tz)
+    bind n00: f64 = hash2_f64(ix, iz)
+    bind n10: f64 = hash2_f64(ix + 1, iz)
+    bind n01: f64 = hash2_f64(ix, iz + 1)
+    bind n11: f64 = hash2_f64(ix + 1, iz + 1)
+    bind nx0: f64 = lerp_f64(n00, n10, ux)
+    bind nx1: f64 = lerp_f64(n01, n11, ux)
+    give lerp_f64(nx0, nx1, uz)
+
+pub op fbm2(x: f64, z: f64) -> f64
+    bind v1: f64 = value_noise2(x, z) * 0.55
+    bind v2: f64 = value_noise2(x * 2.03 + 17.3, z * 2.03 + 9.1) * 0.30
+    bind v3: f64 = value_noise2(x * 4.07 + 31.7, z * 4.07 + 4.9) * 0.15
+    give v1 + v2 + v3
+
+-- Signed distance helpers (3D primitives for clean realistic architecture & environment)
+pub op sd_sphere(px: f64, py: f64, pz: f64, r: f64) -> f64
+    give sqrt_f64(px * px + py * py + pz * pz) - r
+
+pub op sd_box(px: f64, py: f64, pz: f64, bx: f64, by: f64, bz: f64) -> f64
+    bind dx: f64 = abs_f64(px) - bx
+    bind dy: f64 = abs_f64(py) - by
+    bind dz: f64 = abs_f64(pz) - bz
+    bind ox: f64 = max_f64(dx, 0.0)
+    bind oy: f64 = max_f64(dy, 0.0)
+    bind oz: f64 = max_f64(dz, 0.0)
+    bind outside: f64 = sqrt_f64(ox * ox + oy * oy + oz * oz)
+    bind inside: f64 = min_f64(max_f64(dx, max_f64(dy, dz)), 0.0)
+    give outside + inside
+
+pub op sd_cylinder_y(px: f64, py: f64, pz: f64, r: f64, half_h: f64) -> f64
+    bind dr: f64 = sqrt_f64(px * px + pz * pz) - r
+    bind dy: f64 = abs_f64(py) - half_h
+    bind or_: f64 = max_f64(dr, 0.0)
+    bind oy: f64 = max_f64(dy, 0.0)
+    give sqrt_f64(or_ * or_ + oy * oy) + min_f64(max_f64(dr, dy), 0.0)
+
+-- Color packing (R, G, B in 0..255 -> 0xRRGGBB)
+pub op rgb(r: i64, g: i64, b: i64) -> i64
+    bind rr: i64 = clamp_i64(r, 0, 255)
+    bind gg: i64 = clamp_i64(g, 0, 255)
+    bind bb: i64 = clamp_i64(b, 0, 255)
+    give (rr << 16) | (gg << 8) | bb
+
+pub op rgb_r(c: i64) -> i64
+    give (c >> 16) & 255
+
+pub op rgb_g(c: i64) -> i64
+    give (c >> 8) & 255
+
+pub op rgb_b(c: i64) -> i64
+    give c & 255
+
+pub op mix_rgb(c1: i64, c2: i64, t: f64) -> i64
+    bind k: f64 = clamp_f64(t, 0.0, 1.0)
+    bind inv: f64 = 1.0 - k
+    bind r: i64 = ((rgb_r(c1) as f64) * inv + (rgb_r(c2) as f64) * k) as i64
+    bind g: i64 = ((rgb_g(c1) as f64) * inv + (rgb_g(c2) as f64) * k) as i64
+    bind b: i64 = ((rgb_b(c1) as f64) * inv + (rgb_b(c2) as f64) * k) as i64
+    give rgb(r, g, b)
+
+pub op scale_rgb(c: i64, f: f64) -> i64
+    bind r: i64 = ((rgb_r(c) as f64) * f) as i64
+    bind g: i64 = ((rgb_g(c) as f64) * f) as i64
+    bind b: i64 = ((rgb_b(c) as f64) * f) as i64
+    give rgb(r, g, b)
+
+-- Pure CXW helper: copy a CXW text literal into a NUL-terminated heap buffer for Linux syscall builtins
+pub op cstr_new(s: text) -> i64
+    bind buf: i64 = rt_heap_alloc(256)
+    bind n: i64 = rt_buf_append_cstr(buf, 0, s)
+    rt_store_u8(buf, n, 0)
+    give buf
+
+pub op cstr_eq_text(ptr: i64, s: text) -> bool
+    bind tmp: i64 = cstr_new(s)
+    bind eq: bool = rt_streq(ptr, tmp)
+    rt_heap_free(tmp)
+    give eq

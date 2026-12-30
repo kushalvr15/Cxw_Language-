@@ -1,0 +1,465 @@
+-- Verdant Relic: Oath of the Falls
+-- Complete Offline 3D Action-RPG written 100% strictly in CXW Language (zero libc, zero Python, zero external runtime).
+-- Landscape 16:9 Horizontal Aspect Ratio | Full Player Control & Free Will | Dungeons, Guild, Inn, Forge, Training & Story.
+unit game.main
+
+use game.math3d
+use game.state
+use game.world
+use game.combat
+use game.economy
+use game.renderer3d
+
+op print_event_banner(st: i64) -> ()
+    bind ev: i64 = state.gs_get(st, state.S_EVENT)
+    bind v1: i64 = state.gs_get(st, state.S_EVENT_VAL)
+    bind v2: i64 = state.gs_get(st, state.S_EVENT_VAL2)
+    when ev == state.EV_NONE
+        give
+    when ev == state.EV_HIT
+        print_text("[COMBAT] Slash hit ")
+        print_text(state.mob_name(v2))
+        print_text(" for ")
+        print_i64(v1)
+        println_text(" DMG!")
+    else when ev == state.EV_CRIT
+        print_text("[CRITICAL] Massive strike on ")
+        print_text(state.mob_name(v2))
+        print_text(" for ")
+        print_i64(v1)
+        println_text(" DMG!")
+    else when ev == state.EV_KILL_HEAD
+        print_text("[TROPHY] Defeated ")
+        print_text(state.mob_name(v1))
+        print_text("! Collected its HEAD (+")
+        print_i64(v2)
+        println_text(" XP). Submit at Guild!")
+    else when ev == state.EV_LEVEL_UP
+        print_text("[LEVEL UP] You reached Level ")
+        print_i64(v1)
+        println_text("! HP/Stamina restored, STR/AGI/DEF increased!")
+    else when ev == state.EV_PARRY
+        println_text("[PARRY] Perfect guard! Incoming strike deflected (0 DMG)!")
+    else when ev == state.EV_DODGE
+        println_text("[DODGE] Tactical roll! Evaded attack and repositioned.")
+    else when ev == state.EV_PLAYER_HIT
+        print_text("[OUCH] ")
+        print_text(state.mob_name(v2))
+        print_text(" struck you for ")
+        print_i64(v1)
+        println_text(" DMG!")
+    else when ev == state.EV_GUILD_SUBMIT
+        print_text("[GUILD] Submitted ")
+        print_i64(v1)
+        print_text(" monster head(s). Paid ")
+        print_i64(v2)
+        println_text(" Gold!")
+    else when ev == state.EV_RANK_UP
+        print_text("[PROMOTION] Guild Rank Up -> ")
+        print_text(state.rank_name(v1))
+        print_text("! Bounty paid: ")
+        print_i64(v2)
+        println_text(" Gold!")
+    else when ev == state.EV_BUY_FOOD
+        print_text("[INN] Purchased meal/item #")
+        print_i64(v1)
+        print_text(" (-")
+        print_i64(v2)
+        println_text("g). Feeling restored & Well-Fed!")
+    else when ev == state.EV_REST_INN
+        print_text("[INN] Full Feast & Rest (-")
+        print_i64(v1)
+        print_text("g). HP full (")
+        print_i64(v2)
+        println_text("), Hunger 100%, Well-Fed buff!")
+    else when ev == state.EV_BUY_WEAPON
+        print_text("[SMITHY] Equipped ")
+        print_text(state.weapon_name(v1))
+        print_text(" (-")
+        print_i64(v2)
+        println_text("g).")
+    else when ev == state.EV_UPG_SWORD
+        print_text("[SMITHY] Forged sword to +")
+        print_i64(v1)
+        print_text(" (-")
+        print_i64(v2)
+        println_text("g)! Attack power boosted.")
+    else when ev == state.EV_TRAIN
+        print_text("[TRAINING] Completed drill #")
+        print_i64(v1)
+        print_text(" -> stat/XP now ")
+        print_i64(v2)
+        println_text("!")
+    else when ev == state.EV_NO_GOLD
+        print_text("[GOLD] Need ")
+        print_i64(v1)
+        print_text("g (you have ")
+        print_i64(v2)
+        println_text("g). Hunt monsters & turn in heads!")
+    else when ev == state.EV_NO_HEADS
+        println_text("[GUILD] No monster heads in bag. Hunt monsters first!")
+    else when ev == state.EV_STORY
+        print_text("[STORY] Advanced to ")
+        println_text(economy.story_title(v1))
+    else when ev == state.EV_ZONE_ENTER
+        print_text("[TRAVEL] Entered ")
+        println_text(state.zone_name(v1))
+    else when ev == state.EV_SAVE_OK
+        print_text("[SAVE] Saved offline progress (")
+        print_i64(v1)
+        println_text(" bytes -> save.dat).")
+    else when ev == state.EV_LOAD_OK
+        print_text("[LOAD] Restored Lv.")
+        print_i64(v1)
+        print_text(" hero with ")
+        print_i64(v2)
+        println_text("g.")
+    else when ev == state.EV_LOAD_FAIL
+        println_text("[LOAD] No valid save.dat found (magic/checksum check failed).")
+    else when ev == state.EV_POTION_HEAL
+        print_text("[FLASK] Verdant Herb Flask healed +")
+        print_i64(v1)
+        print_text(" HP (now ")
+        print_i64(v2)
+        println_text(").")
+    else when ev == state.EV_MISS
+        when v1 == 3
+            println_text("[STAMINA] Too exhausted! Wait or eat Inn food.")
+        else
+            println_text("[MISS] No monster in sword cone/range. Aim & step closer!")
+    else when ev == state.EV_BOSS_WIN
+        print_text("[VICTORY] Abyssal Wyvern slain! Trophy head & Emerald Relic claimed (+")
+        print_i64(v1)
+        println_text(" XP)! Free roam unlocked.")
+    else when ev == state.EV_DEAD
+        println_text("[DEFEATED] You fell in battle! Press R to recover at Inn (or load save).")
+    else when ev == state.EV_RENDER_BMP
+        print_text("[FRAME] Saved 16:9 3D BMP screenshot ")
+        print_i64(v1)
+        print_text("x")
+        print_i64(v2)
+        println_text(" -> capture.bmp")
+    else when ev == state.EV_MAX_UPG
+        println_text("[SMITHY] Sword is already at maximum +5 temper!")
+    else when ev == state.EV_KEY_LOCKED
+        println_text("[GATE] Dungeon sealed! Submit 2 heads at Guild or buy Key (50g).")
+
+op print_hud(st: i64) -> ()
+    bind zone: i64 = state.gs_get(st, state.S_ZONE)
+    print_text("=== ")
+    print_text(state.zone_name(zone))
+    print_text(" | ")
+    print_text(economy.story_title(state.gs_get(st, state.S_CHAPTER)))
+    println_text(" ===")
+
+    print_text("HP:")
+    print_i64(state.gs_get(st, state.S_HP))
+    print_text("/")
+    print_i64(state.gs_get(st, state.S_MAX_HP))
+    print_text("  STAM:")
+    print_i64(state.gs_get(st, state.S_STAM))
+    print_text("/")
+    print_i64(state.gs_get(st, state.S_MAX_STAM))
+    print_text("  HUNGER:")
+    print_i64(state.gs_get(st, state.S_HUNGER))
+    print_text("%  LV:")
+    print_i64(state.gs_get(st, state.S_LEVEL))
+    print_text(" (")
+    print_i64(state.gs_get(st, state.S_XP))
+    print_text("/")
+    print_i64(state.gs_get(st, state.S_XP_NEXT))
+    println_text(")")
+
+    print_text("GOLD:")
+    print_i64(state.gs_get(st, state.S_GOLD))
+    print_text("g  HEADS:")
+    print_i64(state.total_heads(st))
+    print_text("  BLADE:")
+    print_text(state.weapon_name(state.gs_get(st, state.S_WEAPON_TIER)))
+    print_text(" +")
+    print_i64(state.gs_get(st, state.S_WEAPON_UPG))
+    print_text("  ATK:")
+    print_i64(combat.player_attack_power(st))
+    print_text("  FLASKS:")
+    print_i64(state.gs_get(st, state.S_POTIONS))
+    println_text("")
+
+    print_text("POS:(")
+    print_i64(state.gs_get(st, state.S_PX) / 1000)
+    print_text("m,")
+    print_i64(state.gs_get(st, state.S_PZ) / 1000)
+    print_text("m) YAW:")
+    print_i64(state.gs_get(st, state.S_YAW) / 1000)
+    print_text("deg  MOBS:")
+    print_i64(world.count_zone_mobs(st, zone))
+    print_text("  RANK:")
+    println_text(state.rank_name(state.gs_get(st, state.S_GUILD_RANK)))
+
+    print_event_banner(st)
+
+    -- Show nearest monster status for accurate tactical combat
+    var nearest_i: i64 = -1
+    var nearest_d: i64 = 999999
+    var i: i64 = 0
+    loop while i < state.MAX_MOBS
+        when state.mob_get(st, i, state.M_ZONE) == zone and state.mob_get(st, i, state.M_TYPE) != state.MOB_NONE and state.mob_get(st, i, state.M_HP) > 0
+            bind d: i64 = world.dist_mm(state.gs_get(st, state.S_PX), state.gs_get(st, state.S_PZ), state.mob_get(st, i, state.M_X), state.mob_get(st, i, state.M_Z))
+            when d < nearest_d
+                nearest_d = d
+                nearest_i = i
+        i += 1
+    when nearest_i >= 0
+        print_text("TARGET: ")
+        print_text(state.mob_name(state.mob_get(st, nearest_i, state.M_TYPE)))
+        print_text(" HP ")
+        print_i64(state.mob_get(st, nearest_i, state.M_HP))
+        print_text("/")
+        print_i64(state.mob_get(st, nearest_i, state.M_MAX_HP))
+        print_text(" Dist ")
+        print_i64(nearest_d / 1000)
+        print_text("m")
+        when state.mob_get(st, nearest_i, state.M_TELEGRAPH) == 1
+            print_text("  [WINDUP! PARRY/DODGE!]")
+        println_text("")
+
+    bind mode: i64 = state.gs_get(st, state.S_MODE)
+    when mode == state.MODE_GUILD
+        println_text("[GUILD MENU] 1=Submit Heads  2=Buy Dungeon Key(50g)  3=Quest Info  0=Close")
+    else when mode == state.MODE_INN
+        println_text("[INN MENU] 1=Waterfall Tea(10g) 2=Herb Broth(20g) 3=Roasted Boar(35g) 4=Feast+Bed(60g) 5=Herb Flask(25g) 0=Close")
+    else when mode == state.MODE_SMITHY
+        print_text("[SMITHY/TRAINING] 1=Upgrade Sword(")
+        print_i64(economy.upgrade_sword_cost(st))
+        println_text("g) 2=Train STR 3=Train AGI 4=Train DEF 5=Free Dummy 6=Buy Iron 7=Verdant 8=Sunsteel 9=Rune 0=Close")
+    else when mode == state.MODE_MAP
+        println_text("[WORLD TRAVEL] 1=Verdant Falls 2=Guild Square 3=Timberhearth Inn 4=Smithy/Yard 5=Dungeon F1 6=F2 7=F3 Boss 8=Respawn Mobs 0=Close")
+    else
+        println_text("CTRL: W/A/S/D=Move Q/E=Turn J=Slash K=Cleave L=Dodge P=Parry F=Flask U=Jump | G=Guild I=Inn T=Smithy/Train M=Map V=Save O=Load B=3D-BMP X=Quit")
+
+op handle_key(st: i64, ch: i64) -> bool
+    -- Convert uppercase ASCII to lowercase for ease of control
+    var c: i64 = ch
+    when c >= 65 and c <= 90
+        c = c + 32
+
+    bind mode: i64 = state.gs_get(st, state.S_MODE)
+    -- Mode-specific menus
+    when mode == state.MODE_GUILD
+        when c == 48
+            state.gs_set(st, state.S_MODE, state.MODE_EXPLORE)
+        else when c == 49
+            economy.submit_monster_heads(st)
+        else when c == 50
+            economy.buy_dungeon_key(st)
+        else when c == 51
+            state.set_event(st, state.EV_STORY, state.gs_get(st, state.S_CHAPTER), 0)
+        give true
+
+    when mode == state.MODE_INN
+        when c == 48
+            state.gs_set(st, state.S_MODE, state.MODE_EXPLORE)
+        else when c >= 49 and c <= 53
+            economy.buy_inn_item(st, c - 48)
+        give true
+
+    when mode == state.MODE_SMITHY
+        when c == 48
+            state.gs_set(st, state.S_MODE, state.MODE_EXPLORE)
+        else when c == 49
+            economy.upgrade_sword(st)
+        else when c == 50
+            economy.train_hero(st, 1)
+        else when c == 51
+            economy.train_hero(st, 2)
+        else when c == 52
+            economy.train_hero(st, 3)
+        else when c == 53
+            economy.train_hero(st, 4)
+        else when c == 54
+            economy.buy_weapon(st, 1)
+        else when c == 55
+            economy.buy_weapon(st, 2)
+        else when c == 56
+            economy.buy_weapon(st, 3)
+        else when c == 57
+            economy.buy_weapon(st, 4)
+        give true
+
+    when mode == state.MODE_MAP
+        when c == 48
+            state.gs_set(st, state.S_MODE, state.MODE_EXPLORE)
+        else when c == 49
+            world.enter_zone(st, state.ZONE_FALLS, 0, 0, 0)
+        else when c == 50
+            world.enter_zone(st, state.ZONE_TOWN, 0, 0, 0)
+        else when c == 51
+            world.enter_zone(st, state.ZONE_INN, 0, 1500, 0)
+        else when c == 52
+            world.enter_zone(st, state.ZONE_SMITHY, 0, 1500, 0)
+        else when c == 53
+            when state.gs_get(st, state.S_DUNGEON_KEY) == 0 and state.gs_get(st, state.S_CHAPTER) < 3
+                state.set_event(st, state.EV_KEY_LOCKED, 0, 0)
+            else
+                world.enter_zone(st, state.ZONE_DUNGEON_1, 0, 1000, 0)
+        else when c == 54
+            when state.gs_get(st, state.S_DUNGEON_KEY) == 0
+                state.set_event(st, state.EV_KEY_LOCKED, 0, 0)
+            else
+                world.enter_zone(st, state.ZONE_DUNGEON_2, 0, 1000, 0)
+        else when c == 55
+            when state.gs_get(st, state.S_DUNGEON_KEY) == 0
+                state.set_event(st, state.EV_KEY_LOCKED, 0, 0)
+            else
+                world.enter_zone(st, state.ZONE_DUNGEON_3, 0, 1500, 0)
+        else when c == 56
+            world.respawn_zone_mobs(st, state.gs_get(st, state.S_ZONE))
+            state.set_event(st, state.EV_ZONE_ENTER, state.gs_get(st, state.S_ZONE), 1)
+        give true
+
+    -- Exploration & Combat controls (free will!)
+    when c == 120
+        give false
+    else when c == 119
+        combat.move_player(st, 1500, 0)
+        combat.step_world(st)
+    else when c == 115
+        combat.move_player(st, -1500, 0)
+        combat.step_world(st)
+    else when c == 97
+        combat.move_player(st, 0, -1400)
+        combat.step_world(st)
+    else when c == 100
+        combat.move_player(st, 0, 1400)
+        combat.step_world(st)
+    else when c == 113
+        combat.turn_player(st, -15000)
+        combat.step_world(st)
+    else when c == 101
+        combat.turn_player(st, 15000)
+        combat.step_world(st)
+    else when c == 106
+        combat.player_attack(st, 1)
+        combat.step_world(st)
+    else when c == 107
+        combat.player_attack(st, 2)
+        combat.step_world(st)
+    else when c == 108
+        combat.dodge_roll(st)
+        combat.step_world(st)
+    else when c == 112
+        combat.parry_stance(st)
+        combat.step_world(st)
+    else when c == 117
+        combat.jump_player(st)
+        combat.step_world(st)
+    else when c == 102
+        combat.drink_potion(st)
+    else when c == 103
+        state.gs_set(st, state.S_MODE, state.MODE_GUILD)
+    else when c == 105
+        state.gs_set(st, state.S_MODE, state.MODE_INN)
+    else when c == 116
+        state.gs_set(st, state.S_MODE, state.MODE_SMITHY)
+    else when c == 109
+        state.gs_set(st, state.S_MODE, state.MODE_MAP)
+    else when c == 118
+        state.save_game(st, "save.dat")
+    else when c == 111
+        state.load_game(st, "save.dat")
+    else when c == 98
+        renderer3d.render_bmp_frame(st, "capture.bmp", 640, 360)
+    else when c == 114
+        -- Talk to Mira if in Verdant Falls, or recover at Inn if defeated
+        when state.gs_get(st, state.S_ALIVE) == 0
+            state.gs_set(st, state.S_ALIVE, 1)
+            state.gs_set(st, state.S_HP, state.gs_get(st, state.S_MAX_HP))
+            state.gs_set(st, state.S_STAM, state.gs_get(st, state.S_MAX_STAM))
+            world.enter_zone(st, state.ZONE_INN, 0, 1500, 0)
+        else
+            economy.talk_to_mira(st, 1)
+    give true
+
+op render_showcase_frames(st: i64) -> i32
+    println_text("Rendering 5 horizontal 16:9 (640x360) 3D BMP frames in pure CXW...")
+    -- 1. Verdant Falls Valley (reference photo inspiration!)
+    world.enter_zone(st, state.ZONE_FALLS, 0, 0, 0)
+    state.gs_set(st, state.S_TICK, 4)
+    bind ok1: bool = renderer3d.render_bmp_frame(st, "frames/01_verdant_falls.bmp", 640, 360)
+    println_bool(ok1)
+
+    -- 2. Sunspire Guild Square (classical architecture & fountain)
+    world.enter_zone(st, state.ZONE_TOWN, 0, 0, 0)
+    bind ok2: bool = renderer3d.render_bmp_frame(st, "frames/02_guild_square.bmp", 640, 360)
+    println_bool(ok2)
+
+    -- 3. Timberhearth Inn (warm timber interior & glowing hearth)
+    world.enter_zone(st, state.ZONE_INN, 0, 1500, 0)
+    bind ok3: bool = renderer3d.render_bmp_frame(st, "frames/03_timberhearth_inn.bmp", 640, 360)
+    println_bool(ok3)
+
+    -- 4. Dungeon Floor 1: Sunken Vestibule (realistic stone pillars, torches, moss, monsters!)
+    world.enter_zone(st, state.ZONE_DUNGEON_1, 0, 1500, 0)
+    bind ok4: bool = renderer3d.render_bmp_frame(st, "frames/04_dungeon_f1.bmp", 640, 360)
+    println_bool(ok4)
+
+    -- 5. Dungeon Floor 3: Wyvern Sanctum (boss arena, emerald relic altar, Abyssal Wyvern!)
+    world.enter_zone(st, state.ZONE_DUNGEON_3, 0, 8500, 0)
+    state.gs_set(st, state.S_WEAPON_TIER, 2)
+    state.gs_set(st, state.S_ATK_ANIM, 2)
+    bind ok5: bool = renderer3d.render_bmp_frame(st, "frames/05_dungeon_boss.bmp", 640, 360)
+    println_bool(ok5)
+
+    when ok1 and ok2 and ok3 and ok4 and ok5
+        println_text("OK: all 5 pure-CXW 640x360 3D BMP screenshots rendered!")
+        give 0
+    give 1
+
+op run_interactive(st: i64) -> i32
+    bind inbuf: i64 = rt_heap_alloc(64)
+    var running: bool = true
+    loop while running
+        renderer3d.render_ansi_viewport(st)
+        print_hud(st)
+        print_text("> ")
+        bind nread: i64 = rt_read(0, inbuf, 32)
+        when nread <= 0
+            stop
+        var idx: i64 = 0
+        loop while idx < nread and running
+            bind ch: i64 = rt_load_u8(inbuf, idx)
+            when ch != 10 and ch != 13 and ch != 32
+                running = handle_key(st, ch)
+            idx += 1
+    rt_heap_free(inbuf)
+    println_text("Farewell, Adventurer of Verdant Falls.")
+    give 0
+
+op main() -> i32
+    bind st: i64 = state.state_new()
+    var exit_code: i32 = 0
+    when rt_argc() > 1
+        bind arg1: i64 = rt_argv(1)
+        when math3d.cstr_eq_text(arg1, "--render-showcase")
+            exit_code = render_showcase_frames(st)
+        else when math3d.cstr_eq_text(arg1, "--bench")
+            -- Pure CXW performance check: 100 simulation ticks + 1 full 640x360 3D frame
+            var i: i64 = 0
+            loop while i < 100
+                combat.move_player(st, 100, 0)
+                combat.turn_player(st, 1000)
+                combat.step_world(st)
+                i += 1
+            world.enter_zone(st, state.ZONE_FALLS, 0, 0, 0)
+            bind ok: bool = renderer3d.render_bmp_frame(st, "frames/bench_frame.bmp", 640, 360)
+            println_text("BENCH OK:")
+            println_bool(ok)
+            println_i64(state.gs_get(st, state.S_TICK))
+            println_i64(state.gs_get(st, state.S_FRAMES))
+            exit_code = 0
+        else
+            println_text("Usage: verdant_relic [--render-showcase | --bench]")
+            exit_code = 2
+    else
+        exit_code = run_interactive(st)
+    state.state_free(st)
+    give exit_code

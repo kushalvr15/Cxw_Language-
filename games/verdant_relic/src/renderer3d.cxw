@@ -1,0 +1,949 @@
+-- Pure CXW 16:9 Landscape 3D Software Renderer (SSE2 f64 raycaster + procedural PBR-style shading).
+-- Every ray helper keeps <= 8 f64 parameters so 100% of arguments pass directly in SysV64 XMM0..XMM7 registers
+-- (avoids CXW v0.8.0's >8 float stack-offset quirk while maximizing native SSE2 speed).
+-- Outputs:
+--   1. Full 640x360 24-bit BMP image directly to disk via raw Linux syscalls (no libc, no libraries).
+--   2. Fast 72x40 ANSI truecolor half-block terminal viewport for live interactive play.
+unit game.renderer3d
+
+use game.math3d
+use game.state
+use game.world
+
+-- Fast sky color with sunlit gradient + fluffy cumulus clouds
+op sample_sky(dx: f64, dy: f64, dz: f64, time_f: f64) -> i64
+    bind h: f64 = math3d.clamp_f64(dy, 0.0, 1.0)
+    bind c_hor: i64 = math3d.rgb(172, 228, 248)
+    bind c_zen: i64 = math3d.rgb(34, 174, 232)
+    var col: i64 = math3d.mix_rgb(c_hor, c_zen, math3d.sqrt_f64(h))
+
+    bind sdot: f64 = dx * 0.32 + dy * 0.60 + dz * 0.72
+    when sdot > 0.88
+        bind glow: f64 = math3d.smoothstep_f64(0.88, 0.995, sdot)
+        col = math3d.mix_rgb(col, math3d.rgb(255, 248, 214), glow * 0.88)
+    when sdot > 0.992
+        col = math3d.mix_rgb(col, math3d.rgb(255, 255, 244), 0.96)
+
+    when dy > 0.05
+        bind cu: f64 = (dx / (dy + 0.17)) * 2.0 + time_f * 0.014
+        bind cv: f64 = (dz / (dy + 0.17)) * 1.4
+        bind cn: f64 = math3d.fbm2(cu, cv)
+        bind cloud_mask: f64 = math3d.smoothstep_f64(0.41, 0.70, cn) * math3d.smoothstep_f64(0.05, 0.22, dy)
+        when cloud_mask > 0.01
+            bind shade: f64 = math3d.smoothstep_f64(0.40, 0.76, math3d.fbm2(cu + 0.18, cv - 0.12))
+            bind c_cloud: i64 = math3d.mix_rgb(math3d.rgb(212, 232, 242), math3d.rgb(255, 253, 248), 0.45 + 0.55 * shade)
+            col = math3d.mix_rgb(col, c_cloud, cloud_mask * 0.92)
+    give col
+
+-- Procedural ashlar stone brick texture (used for dungeons, guild hall, archways, pillars)
+op stone_brick_color(u: f64, v: f64, base_c: i64, mortar_c: i64, moss_amt: f64) -> i64
+    bind row: i64 = math3d.floor_f64(v * 2.0) as i64
+    var su: f64 = u * 1.2
+    when (row & 1) != 0
+        su = su + 0.5
+    bind fu: f64 = math3d.fract_f64(su)
+    bind fv: f64 = math3d.fract_f64(v * 2.0)
+    bind edge_u: bool = fu < 0.045 or fu > 0.955
+    bind edge_v: bool = fv < 0.065 or fv > 0.935
+    when edge_u or edge_v
+        give mortar_c
+    bind block_noise: f64 = math3d.hash2_f64(math3d.floor_f64(su) as i64, row)
+    bind grain: f64 = math3d.value_noise2(u * 5.0, v * 5.0)
+    var c: i64 = math3d.scale_rgb(base_c, 0.80 + 0.24 * block_noise + 0.12 * grain)
+    when moss_amt > 0.01
+        bind m: f64 = math3d.smoothstep_f64(0.46, 0.78, math3d.fbm2(u * 1.6, v * 1.6)) * moss_amt
+        c = math3d.mix_rgb(c, math3d.rgb(54, 112, 52), m)
+    give c
+
+-- Procedural wood plank texture for Timberhearth Inn
+op wood_plank_color(u: f64, v: f64, base_c: i64) -> i64
+    bind fv: f64 = math3d.fract_f64(v * 3.0)
+    when fv < 0.05 or fv > 0.95
+        give math3d.scale_rgb(base_c, 0.48)
+    bind grain: f64 = math3d.value_noise2(u * 6.0, v * 18.0)
+    bind band: f64 = math3d.sin_f64(v * 42.0 + grain * 4.0) * 0.07
+    give math3d.scale_rgb(base_c, 0.90 + 0.20 * grain + band)
+
+-- Ray vs Sphere in relative coordinates (7 f64 args -> ALL in XMM0..XMM6!)
+op ray_sphere_rel(rx: f64, ry: f64, rz: f64, dx: f64, dy: f64, dz: f64, rad: f64) -> f64
+    bind b: f64 = rx * dx + ry * dy + rz * dz
+    bind c: f64 = rx * rx + ry * ry + rz * rz - rad * rad
+    bind disc: f64 = b * b - c
+    when disc < 0.0
+        give 999.0
+    bind t: f64 = (0.0 - b) - math3d.sqrt_f64(disc)
+    when t > 0.05
+        give t
+    give 999.0
+
+-- Ray vs grounded vertical cylinder [y0=0, y1] in relative XZ (8 f64 args -> ALL in XMM0..XMM7!)
+op ray_cyl_rel(rx: f64, oy: f64, rz: f64, dx: f64, dy: f64, dz: f64, y1: f64, rad: f64) -> f64
+    bind a: f64 = dx * dx + dz * dz
+    when a < 0.00001
+        give 999.0
+    bind b: f64 = 2.0 * (rx * dx + rz * dz)
+    bind c: f64 = rx * rx + rz * rz - rad * rad
+    bind disc: f64 = b * b - 4.0 * a * c
+    when disc < 0.0
+        give 999.0
+    bind s: f64 = math3d.sqrt_f64(disc)
+    bind t: f64 = (0.0 - b - s) / (2.0 * a)
+    when t > 0.05
+        bind hy: f64 = oy + dy * t
+        when hy >= 0.0 and hy <= y1
+            give t
+    give 999.0
+
+-- Ray vs axis-aligned box centered at relative (rx, ry, rz) with square footprint hx=hz and half-height hy (8 f64 args -> XMM0..XMM7!)
+op ray_pillar_box_rel(rx: f64, ry: f64, rz: f64, dx: f64, dy: f64, dz: f64, hx: f64, hy: f64) -> f64
+    var tmin: f64 = -9999.0
+    var tmax: f64 = 9999.0
+    when math3d.abs_f64(dx) > 0.00001
+        bind invx: f64 = 1.0 / dx
+        var t1: f64 = (0.0 - hx - rx) * invx
+        var t2: f64 = (hx - rx) * invx
+        when t1 > t2
+            bind tmp: f64 = t1
+            t1 = t2
+            t2 = tmp
+        tmin = math3d.max_f64(tmin, t1)
+        tmax = math3d.min_f64(tmax, t2)
+    else
+        when math3d.abs_f64(rx) > hx
+            give 999.0
+
+    when math3d.abs_f64(dy) > 0.00001
+        bind invy: f64 = 1.0 / dy
+        var t1: f64 = (0.0 - hy - ry) * invy
+        var t2: f64 = (hy - ry) * invy
+        when t1 > t2
+            bind tmp: f64 = t1
+            t1 = t2
+            t2 = tmp
+        tmin = math3d.max_f64(tmin, t1)
+        tmax = math3d.min_f64(tmax, t2)
+    else
+        when math3d.abs_f64(ry) > hy
+            give 999.0
+
+    when math3d.abs_f64(dz) > 0.00001
+        bind invz: f64 = 1.0 / dz
+        var t1: f64 = (0.0 - hx - rz) * invz
+        var t2: f64 = (hx - rz) * invz
+        when t1 > t2
+            bind tmp: f64 = t1
+            t1 = t2
+            t2 = tmp
+        tmin = math3d.max_f64(tmin, t1)
+        tmax = math3d.min_f64(tmax, t2)
+    else
+        when math3d.abs_f64(rz) > hx
+            give 999.0
+
+    when tmax >= math3d.max_f64(tmin, 0.05) and tmin > 0.05
+        give tmin
+    give 999.0
+
+-- Ray vs lintel beam spanning along X (half-width hx, fixed thickness hz=0.55)
+op ray_lintel_rel(rx: f64, ry: f64, rz: f64, dx: f64, dy: f64, dz: f64, hx: f64, hy: f64) -> f64
+    var tmin: f64 = -9999.0
+    var tmax: f64 = 9999.0
+    bind hz: f64 = 0.65
+    when math3d.abs_f64(dx) > 0.00001
+        bind invx: f64 = 1.0 / dx
+        var t1: f64 = (0.0 - hx - rx) * invx
+        var t2: f64 = (hx - rx) * invx
+        when t1 > t2
+            bind tmp: f64 = t1
+            t1 = t2
+            t2 = tmp
+        tmin = math3d.max_f64(tmin, t1)
+        tmax = math3d.min_f64(tmax, t2)
+    else
+        when math3d.abs_f64(rx) > hx
+            give 999.0
+
+    when math3d.abs_f64(dy) > 0.00001
+        bind invy: f64 = 1.0 / dy
+        var t1: f64 = (0.0 - hy - ry) * invy
+        var t2: f64 = (hy - ry) * invy
+        when t1 > t2
+            bind tmp: f64 = t1
+            t1 = t2
+            t2 = tmp
+        tmin = math3d.max_f64(tmin, t1)
+        tmax = math3d.min_f64(tmax, t2)
+    else
+        when math3d.abs_f64(ry) > hy
+            give 999.0
+
+    when math3d.abs_f64(dz) > 0.00001
+        bind invz: f64 = 1.0 / dz
+        var t1: f64 = (0.0 - hz - rz) * invz
+        var t2: f64 = (hz - rz) * invz
+        when t1 > t2
+            bind tmp: f64 = t1
+            t1 = t2
+            t2 = tmp
+        tmin = math3d.max_f64(tmin, t1)
+        tmax = math3d.min_f64(tmax, t2)
+    else
+        when math3d.abs_f64(rz) > hz
+            give 999.0
+
+    when tmax >= math3d.max_f64(tmin, 0.05) and tmin > 0.05
+        give tmin
+    give 999.0
+
+-- Shade a monster 3D figure with real carved silhouette (returns -1 for transparent background cutout!)
+op shade_mob_figure(mtype: i64, u: f64, v: f64, tele: i64, light: f64) -> i64
+    bind au: f64 = math3d.abs_f64(u)
+    var base: i64 = math3d.rgb(66, 138, 56)
+    when mtype == state.MOB_WOLF
+        base = math3d.rgb(112, 102, 92)
+    else when mtype == state.MOB_SKELETON
+        base = math3d.rgb(220, 212, 194)
+    else when mtype == state.MOB_GOLEM
+        base = math3d.rgb(116, 122, 128)
+    else when mtype == state.MOB_WYVERN
+        base = math3d.rgb(34, 132, 104)
+
+    -- Carve authentic per-monster 3D silhouettes
+    when mtype == state.MOB_WYVERN
+        -- Towering winged Abyssal Wyvern silhouette!
+        var inside: bool = false
+        -- Central torso & horned dragon head
+        when au < 0.34 and v > 0.14 and v < 0.90
+            inside = true
+        -- Dramatic flared dragon wings
+        when au >= 0.28 and au < 0.98 and v > (0.42 + (au - 0.3) * 0.25) and v < (0.94 - (au - 0.55) * (au - 0.55) * 0.85)
+            inside = true
+            base = math3d.rgb(26, 94, 78)
+        -- Legs / talons
+        when au > 0.10 and au < 0.28 and v <= 0.22
+            inside = true
+        -- Crown horns
+        when au > 0.16 and au < 0.34 and v >= 0.84 and v < 0.98
+            give math3d.scale_rgb(math3d.rgb(226, 216, 184), light)
+        when inside == false
+            give -1
+    else when mtype == state.MOB_SKELETON
+        var inside: bool = false
+        -- Skull
+        when au < 0.26 and v > 0.72 and v < 0.96
+            inside = true
+        -- Ribcage / shoulders
+        when au < 0.42 and v > 0.38 and v <= 0.72
+            inside = true
+        -- Spine / pelvis
+        when au < 0.22 and v > 0.26 and v <= 0.38
+            inside = true
+        -- Two distinct bony legs
+        when au > 0.08 and au < 0.24 and v <= 0.28
+            inside = true
+        when inside == false
+            give -1
+    else when mtype == state.MOB_WOLF
+        var inside: bool = false
+        when au < 0.56 and v > 0.24 and v < 0.76
+            inside = true
+        -- Pointed ears
+        when au > 0.18 and au < 0.40 and v >= 0.76 and v < 0.95
+            inside = true
+        -- Four-legged stance
+        when au > 0.22 and au < 0.44 and v <= 0.26
+            inside = true
+        when inside == false
+            give -1
+    else
+        -- Goblin / Golem humanoid silhouette (head, shoulders, legs, horns/ears)
+        var inside: bool = false
+        when au < 0.28 and v > 0.70 and v < 0.94
+            inside = true
+        when mtype == state.MOB_GOBLIN and au >= 0.26 and au < 0.54 and v > 0.78 and v < 0.89
+            inside = true
+        when au < 0.46 and v > 0.30 and v <= 0.70
+            inside = true
+        when au > 0.10 and au < 0.34 and v <= 0.32
+            inside = true
+        when inside == false
+            give -1
+
+    when tele == 1
+        base = math3d.mix_rgb(base, math3d.rgb(240, 64, 48), 0.46)
+
+    -- Glowing eyes
+    when v > 0.76 and v < 0.84 and au > 0.07 and au < 0.20
+        when mtype == state.MOB_WYVERN
+            give math3d.rgb(142, 255, 208)
+        give math3d.rgb(255, 224, 86)
+    -- Dark maw / skull nose
+    when v > 0.67 and v < 0.73 and au < 0.16
+        give math3d.rgb(24, 16, 18)
+    -- Emerald chest heart on Wyvern / ribs on Skeleton
+    when mtype == state.MOB_WYVERN and v > 0.42 and v < 0.58 and au < 0.14
+        give math3d.rgb(88, 255, 202)
+    when mtype == state.MOB_SKELETON and au < 0.30 and v > 0.44 and v < 0.64 and math3d.fract_f64(v * 14.0) < 0.35
+        give math3d.scale_rgb(math3d.rgb(48, 44, 40), light)
+    bind rim: f64 = math3d.clamp_f64(1.06 - au * 0.52, 0.44, 1.06)
+    give math3d.scale_rgb(base, light * rim)
+
+-- Verdant Falls Valley (inspired directly by the attached reference photo!)
+op trace_verdant_falls(st: i64, ox: f64, oy: f64, oz: f64, dx: f64, dy: f64, dz: f64, time_f: f64) -> i64
+    var best_t: f64 = 999.0
+    var col: i64 = sample_sky(dx, dy, dz, time_f)
+
+    -- 1. Ground & shimmering emerald-blue pond lagoon (y = 0)
+    when dy < -0.002
+        bind tg: f64 = (0.0 - oy) / dy
+        when tg > 0.05 and tg < best_t
+            bind hx: f64 = ox + dx * tg
+            bind hz: f64 = oz + dz * tg
+            bind dist_bank: f64 = math3d.abs_f64(hx) - 3.6 - math3d.sin_f64(hz * 0.25) * 1.6
+            best_t = tg
+            when hz > 2.0 and hz < 18.8 and dist_bank < 2.4
+                bind rip: f64 = math3d.sin_f64(hx * 3.4 + time_f * 2.2) * math3d.cos_f64(hz * 2.9 - time_f * 1.8)
+                bind refl: i64 = sample_sky(dx + rip * 0.03, math3d.abs_f64(dy) + 0.06, dz, time_f)
+                bind deep_water: i64 = math3d.rgb(36, 128, 138)
+                bind shallow_water: i64 = math3d.rgb(102, 162, 132)
+                bind edge_t: f64 = math3d.smoothstep_f64(-0.6, 2.4, dist_bank)
+                var wcol: i64 = math3d.mix_rgb(deep_water, shallow_water, edge_t * 0.7)
+                wcol = math3d.mix_rgb(wcol, refl, 0.36 + 0.06 * rip)
+                -- Waterfall plunge pool white mist & foam
+                when hz > 13.8 and math3d.abs_f64(hx + 1.2) < 4.6
+                    bind foam: f64 = math3d.smoothstep_f64(13.8, 17.6, hz) * (0.55 + 0.45 * math3d.value_noise2(hx * 2.6, hz * 2.6 - time_f * 2.0))
+                    wcol = math3d.mix_rgb(wcol, math3d.rgb(236, 248, 252), foam * 0.88)
+                -- Emerald relic glow reflected on the water surface!
+                bind drx: f64 = hx - 0.15
+                bind drz: f64 = hz - 6.2
+                bind rdist: f64 = math3d.sqrt_f64(drx * drx + drz * drz)
+                when rdist < 3.4
+                    bind rglow: f64 = (1.0 - rdist / 3.4) * (1.0 - rdist / 3.4)
+                    wcol = math3d.mix_rgb(wcol, math3d.rgb(54, 255, 188), rglow * 0.68)
+                col = wcol
+            else
+                bind n: f64 = math3d.fbm2(hx * 0.45, hz * 0.45)
+                var gcol: i64 = math3d.mix_rgb(math3d.rgb(86, 122, 58), math3d.rgb(144, 134, 102), math3d.smoothstep_f64(0.32, 0.72, n))
+                bind grass: f64 = math3d.smoothstep_f64(0.50, 0.80, math3d.value_noise2(hx * 3.0, hz * 3.0))
+                gcol = math3d.mix_rgb(gcol, math3d.rgb(74, 144, 54), grass * 0.60)
+                when hx > 4.6 and math3d.abs_f64(hz - 4.0) < 2.2
+                    gcol = math3d.mix_rgb(gcol, math3d.rgb(168, 158, 138), 0.72)
+                col = gcol
+
+    -- 2. Curved sunlit rock cliff wall & wide cascading waterfall
+    when dz > 0.08
+        bind z_cliff: f64 = 18.0 - (math3d.abs_f64(dx) * 3.2)
+        bind tc: f64 = (z_cliff - oz) / dz
+        when tc > 0.1 and tc < best_t
+            bind hx: f64 = ox + dx * tc
+            bind hy: f64 = oy + dy * tc
+            bind crag: f64 = math3d.fbm2(hx * 0.28, hy * 0.35)
+            bind ridge: f64 = 5.4 + crag * 5.0 + math3d.sin_f64(hx * 0.34) * 1.3
+            when hy >= -0.2 and hy <= ridge
+                best_t = tc
+                bind wf_dx: f64 = math3d.abs_f64(hx + 0.5)
+                when wf_dx < 2.8 and hy < (ridge - 0.8)
+                    bind wf_edge: f64 = 1.0 - math3d.smoothstep_f64(1.9, 2.8, wf_dx)
+                    bind streak: f64 = math3d.value_noise2(hx * 3.8, hy * 0.65 + time_f * 2.5)
+                    bind mist: f64 = 1.0 - math3d.smoothstep_f64(0.0, 2.6, hy)
+                    var wfc: i64 = math3d.mix_rgb(math3d.rgb(176, 224, 238), math3d.rgb(252, 255, 255), 0.55 + 0.45 * streak)
+                    wfc = math3d.mix_rgb(wfc, math3d.rgb(255, 255, 255), mist * 0.82)
+                    bind rock_under: i64 = math3d.scale_rgb(math3d.rgb(112, 108, 96), 0.78 + 0.35 * crag)
+                    col = math3d.mix_rgb(rock_under, wfc, wf_edge)
+                else
+                    bind strata: f64 = math3d.sin_f64(hy * 2.2 + crag * 3.0) * 0.12
+                    var rcol: i64 = math3d.scale_rgb(math3d.rgb(142, 128, 104), 0.68 + 0.48 * crag + strata)
+                    when hy > (ridge - 1.35)
+                        rcol = math3d.mix_rgb(rcol, math3d.rgb(68, 142, 54), math3d.smoothstep_f64(ridge - 1.35, ridge - 0.25, hy))
+                    bind vine: f64 = math3d.fbm2(hx * 1.4, hy * 0.5)
+                    when vine > 0.66 and hy > 1.2 and hy < 5.0
+                        rcol = math3d.mix_rgb(rcol, math3d.rgb(52, 114, 48), 0.75)
+                    when hx < -3.0 and vine > 0.73 and hy > 2.0 and hy < 4.6
+                        rcol = math3d.rgb(166, 86, 188)
+                    col = rcol
+
+    -- 3. Layered sunlit jungle canopies framing the valley (leaving open blue sky & clouds!)
+    bind tl: f64 = ray_sphere_rel(ox + 9.2, oy - 5.6, oz - 14.5, dx, dy, dz, 3.6)
+    when tl < best_t
+        best_t = tl
+        bind hy: f64 = oy + dy * tl
+        bind n: f64 = math3d.fbm2((ox + dx * tl) * 1.4, hy * 1.6)
+        col = math3d.mix_rgb(math3d.rgb(34, 82, 36), math3d.rgb(126, 178, 76), math3d.smoothstep_f64(2.2, 8.2, hy) * (0.62 + 0.38 * n))
+
+    bind tr: f64 = ray_sphere_rel(ox - 9.4, oy - 5.8, oz - 14.0, dx, dy, dz, 3.8)
+    when tr < best_t
+        best_t = tr
+        bind hy: f64 = oy + dy * tr
+        bind n: f64 = math3d.fbm2((ox + dx * tr) * 1.3, hy * 1.5)
+        col = math3d.mix_rgb(math3d.rgb(40, 88, 40), math3d.rgb(132, 184, 82), math3d.smoothstep_f64(2.4, 8.8, hy) * (0.62 + 0.38 * n))
+
+    bind tf1: f64 = ray_sphere_rel(ox + 5.8, oy - 6.8, oz - 18.0, dx, dy, dz, 2.7)
+    when tf1 < best_t
+        best_t = tf1
+        bind hy: f64 = oy + dy * tf1
+        col = math3d.mix_rgb(math3d.rgb(54, 118, 48), math3d.rgb(158, 202, 98), math3d.smoothstep_f64(4.8, 9.6, hy))
+
+    bind tf2: f64 = ray_sphere_rel(ox - 5.4, oy - 7.0, oz - 17.6, dx, dy, dz, 2.9)
+    when tf2 < best_t
+        best_t = tf2
+        bind hy: f64 = oy + dy * tf2
+        col = math3d.mix_rgb(math3d.rgb(56, 122, 48), math3d.rgb(166, 206, 104), math3d.smoothstep_f64(5.0, 9.8, hy))
+
+    -- 4. Ancient mossy stone archway on the right leading to Sunspire Guild Square
+    bind ta1: f64 = ray_pillar_box_rel(ox - 5.4, oy - 1.8, oz - 9.2, dx, dy, dz, 0.55, 1.8)
+    when ta1 < best_t
+        best_t = ta1
+        col = stone_brick_color(ox + dx * ta1, oy + dy * ta1, math3d.rgb(148, 142, 126), math3d.rgb(82, 78, 70), 0.55)
+    bind ta2: f64 = ray_pillar_box_rel(ox - 8.0, oy - 1.8, oz - 9.2, dx, dy, dz, 0.55, 1.8)
+    when ta2 < best_t
+        best_t = ta2
+        col = stone_brick_color(ox + dx * ta2, oy + dy * ta2, math3d.rgb(148, 142, 126), math3d.rgb(82, 78, 70), 0.55)
+    bind ta3: f64 = ray_lintel_rel(ox - 6.7, oy - 3.85, oz - 9.2, dx, dy, dz, 2.0, 0.42)
+    when ta3 < best_t
+        best_t = ta3
+        col = stone_brick_color(ox + dx * ta3, oy + dy * ta3, math3d.rgb(154, 148, 132), math3d.rgb(82, 78, 70), 0.65)
+
+    -- 5. Left & right palm trunks + mossy riverbank boulders
+    bind ttr: f64 = ray_cyl_rel(ox + 4.8, oy, oz - 8.2, dx, dy, dz, 5.2, 0.28)
+    when ttr < best_t
+        best_t = ttr
+        col = math3d.scale_rgb(math3d.rgb(104, 72, 46), 0.85 + 0.2 * math3d.sin_f64((oy + dy * ttr) * 5.0))
+    bind tb1: f64 = ray_sphere_rel(ox + 3.4, oy - 0.55, oz - 6.6, dx, dy, dz, 0.95)
+    when tb1 < best_t
+        best_t = tb1
+        col = math3d.scale_rgb(math3d.rgb(112, 108, 96), 0.78 + 0.26 * math3d.fbm2(ox + dx * tb1, oy + dy * tb1))
+
+    -- 6. Companion Mira (red adventurer tunic, chestnut hair, khaki shorts, leather boots!)
+    bind tm_legs: f64 = ray_cyl_rel(ox + 1.05, oy, oz - 5.0, dx, dy, dz, 0.92, 0.21)
+    when tm_legs < best_t
+        best_t = tm_legs
+        bind hy: f64 = oy + dy * tm_legs
+        when hy < 0.46
+            col = math3d.rgb(94, 48, 30)
+        else
+            col = math3d.rgb(92, 106, 56)
+    bind tm_body: f64 = ray_cyl_rel(ox + 1.05, oy, oz - 5.0, dx, dy, dz, 1.48, 0.24)
+    when tm_body < best_t and (oy + dy * tm_body) >= 0.90
+        best_t = tm_body
+        col = math3d.rgb(176, 40, 46)
+    bind tm_head: f64 = ray_sphere_rel(ox + 1.05, oy - 1.66, oz - 5.0, dx, dy, dz, 0.20)
+    when tm_head < best_t
+        best_t = tm_head
+        col = math3d.rgb(132, 72, 42)
+
+    -- 7. Explorer Partner (explorer hat, olive backpack with rolled sleeping mat!)
+    bind te_legs: f64 = ray_cyl_rel(ox - 0.95, oy, oz - 5.4, dx, dy, dz, 0.95, 0.24)
+    when te_legs < best_t
+        best_t = te_legs
+        bind hy: f64 = oy + dy * te_legs
+        when hy < 0.42
+            col = math3d.rgb(96, 62, 38)
+        else
+            col = math3d.rgb(176, 158, 118)
+    bind te_pack: f64 = ray_pillar_box_rel(ox - 0.95, oy - 1.24, oz - 5.26, dx, dy, dz, 0.30, 0.42)
+    when te_pack < best_t
+        best_t = te_pack
+        bind hy: f64 = oy + dy * te_pack
+        when hy > 1.50
+            col = math3d.rgb(178, 150, 104)
+        else
+            col = math3d.rgb(74, 98, 56)
+    bind te_hat: f64 = ray_cyl_rel(ox - 0.95, oy, oz - 5.4, dx, dy, dz, 1.88, 0.29)
+    when te_hat < best_t and (oy + dy * te_hat) >= 1.68
+        best_t = te_hat
+        col = math3d.rgb(154, 130, 88)
+
+    -- 8. Glowing Emerald Relic Orb & Halo
+    bind orb_y: f64 = 1.15 + math3d.sin_f64(time_f * 2.4) * 0.10
+    bind to_orb: f64 = ray_sphere_rel(ox - 0.15, oy - orb_y, oz - 6.0, dx, dy, dz, 0.26)
+    when to_orb < best_t
+        best_t = to_orb
+        col = math3d.rgb(186, 255, 232)
+    else
+        bind rx: f64 = 0.15 - ox
+        bind ry: f64 = orb_y - oy
+        bind rz: f64 = 6.0 - oz
+        bind proj: f64 = rx * dx + ry * dy + rz * dz
+        when proj > 0.2 and proj < best_t
+            bind cx: f64 = ox + dx * proj - 0.15
+            bind cy: f64 = oy + dy * proj - orb_y
+            bind cz: f64 = oz + dz * proj - 6.0
+            bind d_orb: f64 = math3d.sqrt_f64(cx * cx + cy * cy + cz * cz)
+            when d_orb < 1.18
+                bind halo: f64 = 1.0 - d_orb / 1.18
+                col = math3d.mix_rgb(col, math3d.rgb(42, 242, 182), halo * halo * 0.78)
+
+    -- Atmospheric distance haze
+    when best_t < 900.0
+        bind fog: f64 = math3d.smoothstep_f64(11.0, 27.0, best_t)
+        col = math3d.mix_rgb(col, math3d.rgb(174, 224, 238), fog * 0.42)
+
+    give col
+
+-- Clean Realistic 3D Architecture (Guild Square, Timberhearth Inn, Smithy, Dungeons F1-F3)
+op trace_architecture(st: i64, zone: i64, ox: f64, oy: f64, oz: f64, dx: f64, dy: f64, dz: f64, time_f: f64) -> i64
+    bind indoor: bool = world.is_indoor_zone(zone)
+    bind hw: f64 = (world.zone_half_w(zone) as f64) / 1000.0
+    bind minz: f64 = (world.zone_min_z(zone) as f64) / 1000.0
+    bind maxz: f64 = (world.zone_max_z(zone) as f64) / 1000.0
+    var ceil_h: f64 = 5.6
+    when zone == state.ZONE_DUNGEON_2
+        ceil_h = 6.8
+    else when zone == state.ZONE_DUNGEON_3
+        ceil_h = 7.4
+    else when zone == state.ZONE_INN
+        ceil_h = 4.4
+
+    var best_t: f64 = 999.0
+    var col: i64 = math3d.rgb(16, 20, 26)
+    when indoor == false
+        col = sample_sky(dx, dy, dz, time_f)
+
+    var wall_c: i64 = math3d.rgb(138, 132, 118)
+    var mortar_c: i64 = math3d.rgb(62, 58, 52)
+    var floor_c: i64 = math3d.rgb(118, 114, 106)
+    var moss_amt: f64 = 0.0
+    when zone == state.ZONE_TOWN
+        wall_c = math3d.rgb(214, 202, 180)
+        mortar_c = math3d.rgb(132, 122, 104)
+        floor_c = math3d.rgb(196, 186, 166)
+    else when zone == state.ZONE_INN
+        wall_c = math3d.rgb(168, 114, 68)
+        mortar_c = math3d.rgb(78, 48, 28)
+        floor_c = math3d.rgb(138, 92, 56)
+    else when zone == state.ZONE_SMITHY
+        wall_c = math3d.rgb(126, 118, 110)
+        mortar_c = math3d.rgb(62, 56, 52)
+        floor_c = math3d.rgb(108, 102, 94)
+    else when zone == state.ZONE_DUNGEON_1
+        wall_c = math3d.rgb(118, 126, 120)
+        mortar_c = math3d.rgb(44, 50, 46)
+        floor_c = math3d.rgb(92, 100, 96)
+        moss_amt = 0.55
+    else when zone == state.ZONE_DUNGEON_2
+        wall_c = math3d.rgb(116, 108, 124)
+        mortar_c = math3d.rgb(42, 36, 48)
+        floor_c = math3d.rgb(86, 82, 94)
+        moss_amt = 0.25
+    else when zone == state.ZONE_DUNGEON_3
+        wall_c = math3d.rgb(78, 102, 96)
+        mortar_c = math3d.rgb(28, 38, 36)
+        floor_c = math3d.rgb(58, 72, 68)
+        moss_amt = 0.35
+
+    -- 1. Floor
+    when dy < -0.002
+        bind tf: f64 = (0.0 - oy) / dy
+        when tf > 0.05 and tf < best_t
+            bind hx: f64 = ox + dx * tf
+            bind hz: f64 = oz + dz * tf
+            best_t = tf
+            when zone == state.ZONE_INN
+                col = wood_plank_color(hx * 0.6, hz * 0.6, floor_c)
+            else
+                col = stone_brick_color(hx * 0.5, hz * 0.5, floor_c, mortar_c, moss_amt * 0.48)
+
+    -- 2. Vaulted Ceiling (indoor zones)
+    when indoor and dy > 0.002
+        bind tce: f64 = (ceil_h - oy) / dy
+        when tce > 0.05 and tce < best_t
+            bind hz: f64 = oz + dz * tce
+            best_t = tce
+            bind rib: f64 = math3d.abs_f64(math3d.fract_f64(hz * 0.25) - 0.5)
+            var ccol: i64 = math3d.scale_rgb(wall_c, 0.58)
+            when rib > 0.42
+                ccol = math3d.scale_rgb(wall_c, 0.36)
+            col = ccol
+
+    -- 3. Left & Right Walls
+    when math3d.abs_f64(dx) > 0.002
+        var wx: f64 = hw
+        when dx < 0.0
+            wx = 0.0 - hw
+        bind tw: f64 = (wx - ox) / dx
+        when tw > 0.05 and tw < best_t
+            bind hy: f64 = oy + dy * tw
+            bind hz: f64 = oz + dz * tw
+            when hy >= 0.0 and (indoor or hy <= ceil_h)
+                best_t = tw
+                when zone == state.ZONE_INN
+                    col = wood_plank_color(hz * 0.45, hy * 0.45, wall_c)
+                else
+                    col = stone_brick_color(hz * 0.38, hy * 0.42, wall_c, mortar_c, moss_amt)
+
+    -- 4. Back & Front Walls + Archway / Fireplace focal landmark
+    when math3d.abs_f64(dz) > 0.002
+        var wz: f64 = maxz
+        when dz < 0.0
+            wz = minz
+        bind tb: f64 = (wz - oz) / dz
+        when tb > 0.05 and tb < best_t
+            bind hx: f64 = ox + dx * tb
+            bind hy: f64 = oy + dy * tb
+            when hy >= 0.0 and (indoor or hy <= ceil_h)
+                best_t = tb
+                when zone == state.ZONE_INN
+                    col = wood_plank_color(hx * 0.45, hy * 0.45, wall_c)
+                    -- Carved stone hearth fireplace frame & glowing fire!
+                    when dz > 0.0 and math3d.abs_f64(hx) < 2.2 and hy < 2.6
+                        when math3d.abs_f64(hx) > 1.7 or hy > 2.15
+                            col = stone_brick_color(hx * 0.8, hy * 0.8, math3d.rgb(122, 114, 106), math3d.rgb(52, 48, 44), 0.0)
+                        else
+                            bind flick: f64 = 0.8 + 0.2 * math3d.sin_f64(time_f * 9.0 + hx * 4.0)
+                            col = math3d.mix_rgb(math3d.rgb(228, 78, 24), math3d.rgb(255, 228, 118), math3d.smoothstep_f64(0.1, 1.5, 1.7 - math3d.abs_f64(hx)) * flick)
+                else
+                    col = stone_brick_color(hx * 0.38, hy * 0.42, wall_c, mortar_c, moss_amt)
+                    when dz > 0.0 and math3d.abs_f64(hx) < 1.85 and hy < 3.6
+                        when zone == state.ZONE_TOWN
+                            -- Carved archway frame around Guild Hall entrance
+                            when math3d.abs_f64(hx) > 1.45 or hy > 3.1
+                                col = math3d.rgb(186, 152, 86)
+                            else
+                                col = math3d.rgb(34, 40, 48)
+                        else when zone == state.ZONE_SMITHY
+                            col = math3d.mix_rgb(math3d.rgb(194, 58, 18), math3d.rgb(255, 212, 92), 0.58)
+                        else when world.is_dungeon_zone(zone)
+                            col = math3d.mix_rgb(math3d.rgb(24, 68, 58), math3d.rgb(68, 248, 188), (1.0 - math3d.smoothstep_f64(0.2, 1.85, math3d.abs_f64(hx))) * 0.78)
+
+    -- 5. Symmetric colonnade pillars with glowing dungeon torch braziers!
+    var pz1: f64 = 4.5
+    var pz2: f64 = 9.5
+    var pz3: f64 = 14.5
+    var px_off: f64 = 5.0
+    var prad: f64 = 0.65
+    when zone == state.ZONE_TOWN
+        px_off = 7.0
+        pz1 = 4.0
+        pz2 = 11.0
+        pz3 = 99.0
+        prad = 0.62
+    else when zone == state.ZONE_INN
+        px_off = 4.5
+        pz1 = 5.0
+        pz2 = 99.0
+        pz3 = 99.0
+        prad = 0.45
+    else when zone == state.ZONE_DUNGEON_2
+        px_off = 5.4
+        pz1 = 4.5
+        pz2 = 10.0
+        pz3 = 15.5
+        prad = 0.80
+    else when zone == state.ZONE_DUNGEON_3
+        px_off = 6.8
+        pz1 = 6.0
+        pz2 = 13.0
+        pz3 = 99.0
+        prad = 0.78
+
+    var p_idx: i64 = 0
+    loop while p_idx < 6
+        var pzx: f64 = pz1
+        when p_idx == 2 or p_idx == 3
+            pzx = pz2
+        else when p_idx >= 4
+            pzx = pz3
+        var pxx: f64 = 0.0 - px_off
+        when (p_idx & 1) != 0
+            pxx = px_off
+        when pzx < 50.0
+            bind tp: f64 = ray_cyl_rel(ox - pxx, oy, oz - pzx, dx, dy, dz, ceil_h, prad)
+            when tp < best_t
+                best_t = tp
+                bind hx: f64 = ox + dx * tp
+                bind hy: f64 = oy + dy * tp
+                col = stone_brick_color(hx * 0.8, hy * 0.6, math3d.scale_rgb(wall_c, 1.12), mortar_c, moss_amt * 0.6)
+                when world.is_dungeon_zone(zone) and hy > 2.25 and hy < 2.85
+                    bind glow: f64 = 0.75 + 0.25 * math3d.sin_f64(time_f * 7.0 + pzx)
+                    col = math3d.mix_rgb(col, math3d.rgb(255, 192, 74), glow * 0.85)
+        p_idx += 1
+
+    -- 6. Central architectural landmarks
+    when zone == state.ZONE_TOWN
+        bind tfnt: f64 = ray_cyl_rel(ox, oy, oz - 8.0, dx, dy, dz, 1.05, 1.45)
+        when tfnt < best_t
+            best_t = tfnt
+            col = stone_brick_color(ox + dx * tfnt, oy + dy * tfnt, math3d.rgb(222, 216, 204), mortar_c, 0.0)
+        bind twat: f64 = ray_sphere_rel(ox, oy - 1.55, oz - 8.0, dx, dy, dz, 0.48)
+        when twat < best_t
+            best_t = twat
+            col = math3d.rgb(122, 218, 248)
+    else when zone == state.ZONE_DUNGEON_3
+        bind orb_y: f64 = 1.65 + math3d.sin_f64(time_f * 3.0) * 0.15
+        bind talt: f64 = ray_sphere_rel(ox, oy - orb_y, oz - 19.5, dx, dy, dz, 0.62)
+        when talt < best_t
+            best_t = talt
+            col = math3d.rgb(138, 255, 214)
+
+    -- Balanced warm architectural lighting (clear visibility in every zone!)
+    when best_t < 900.0
+        when indoor
+            bind atten: f64 = math3d.clamp_f64(1.0 / (1.0 + best_t * 0.045), 0.42, 1.0)
+            var amb_c: i64 = math3d.rgb(255, 198, 128)
+            when zone == state.ZONE_DUNGEON_1
+                amb_c = math3d.rgb(224, 196, 138)
+            else when zone == state.ZONE_DUNGEON_2
+                amb_c = math3d.rgb(212, 174, 208)
+            else when zone == state.ZONE_DUNGEON_3
+                amb_c = math3d.rgb(92, 238, 192)
+            col = math3d.mix_rgb(math3d.scale_rgb(col, atten), amb_c, (1.0 - atten) * 0.24)
+            bind fog: f64 = math3d.smoothstep_f64(12.0, 28.0, best_t)
+            col = math3d.mix_rgb(col, math3d.rgb(20, 24, 30), fog * 0.45)
+        else
+            bind fog: f64 = math3d.smoothstep_f64(13.0, 30.0, best_t)
+            col = math3d.mix_rgb(col, math3d.rgb(184, 224, 240), fog * 0.36)
+
+    give col
+
+-- Trace active 3D monsters in the current zone & composite closest visible monster
+op overlay_mobs(st: i64, zone: i64, ox: f64, oy: f64, oz: f64, dx: f64, dy: f64, dz: f64, bg_col: i64) -> i64
+    var best_t: f64 = 18.0
+    var col: i64 = bg_col
+    var i: i64 = 0
+    loop while i < state.MAX_MOBS
+        bind mtype: i64 = state.mob_get(st, i, state.M_TYPE)
+        when mtype != state.MOB_NONE and state.mob_get(st, i, state.M_ZONE) == zone and state.mob_get(st, i, state.M_HP) > 0
+            bind mx: f64 = (state.mob_get(st, i, state.M_X) as f64) / 1000.0
+            bind mz: f64 = (state.mob_get(st, i, state.M_Z) as f64) / 1000.0
+            var mh: f64 = 1.65
+            var mr: f64 = 0.58
+            when mtype == state.MOB_WOLF
+                mh = 1.05
+                mr = 0.62
+            else when mtype == state.MOB_GOLEM
+                mh = 2.65
+                mr = 0.95
+            else when mtype == state.MOB_WYVERN
+                mh = 3.85
+                mr = 1.65
+            bind t: f64 = ray_cyl_rel(ox - mx, oy, oz - mz, dx, dy, dz, mh, mr)
+            when t < best_t
+                bind hx: f64 = ox + dx * t
+                bind hy: f64 = oy + dy * t
+                bind u: f64 = (hx - mx) / mr
+                bind v: f64 = math3d.clamp_f64(hy / mh, 0.0, 1.0)
+                bind light: f64 = math3d.clamp_f64(1.0 / (1.0 + t * 0.035), 0.54, 1.0)
+                bind mcol: i64 = shade_mob_figure(mtype, u, v, state.mob_get(st, i, state.M_TELEGRAPH), light)
+                when mcol >= 0
+                    best_t = t
+                    col = mcol
+        i += 1
+    give col
+
+op sword_color_for_tier(tier: i64) -> i64
+    when tier == 0
+        give math3d.rgb(172, 154, 140)
+    when tier == 1
+        give math3d.rgb(208, 216, 224)
+    when tier == 2
+        give math3d.rgb(88, 224, 156)
+    when tier == 3
+        give math3d.rgb(248, 216, 118)
+    when tier == 4
+        give math3d.rgb(118, 204, 254)
+    give math3d.rgb(156, 255, 228)
+
+op sample_scene_pixel(st: i64, sx: f64, sy: f64, time_f: f64) -> i64
+    bind zone: i64 = state.gs_get(st, state.S_ZONE)
+    bind ox: f64 = (state.gs_get(st, state.S_PX) as f64) / 1000.0
+    bind oy: f64 = (state.gs_get(st, state.S_PY) as f64) / 1000.0
+    bind oz: f64 = (state.gs_get(st, state.S_PZ) as f64) / 1000.0
+    bind yaw: f64 = math3d.mdeg_to_rad(state.gs_get(st, state.S_YAW))
+    bind pitch: f64 = math3d.mdeg_to_rad(state.gs_get(st, state.S_PITCH))
+
+    bind aspect: f64 = 1.77777778
+    bind fov: f64 = 0.72
+    bind vx: f64 = sx * fov * aspect * 0.58
+    bind vy_raw: f64 = sy * fov * 0.58
+    bind vz_raw: f64 = 1.0
+
+    bind cp: f64 = math3d.cos_f64(pitch)
+    bind sp: f64 = math3d.sin_f64(pitch)
+    bind vy: f64 = vy_raw * cp + vz_raw * sp
+    bind vz_p: f64 = vz_raw * cp - vy_raw * sp
+
+    bind cy: f64 = math3d.cos_f64(yaw)
+    bind sy_a: f64 = math3d.sin_f64(yaw)
+    bind rx: f64 = vx * cy + vz_p * sy_a
+    bind rz: f64 = vz_p * cy - vx * sy_a
+
+    bind rlen: f64 = math3d.sqrt_f64(rx * rx + vy * vy + rz * rz)
+    bind dx: f64 = rx / rlen
+    bind dy: f64 = vy / rlen
+    bind dz: f64 = rz / rlen
+
+    var col: i64 = 0
+    when zone == state.ZONE_FALLS
+        col = trace_verdant_falls(st, ox, oy, oz, dx, dy, dz, time_f)
+    else
+        col = trace_architecture(st, zone, ox, oy, oz, dx, dy, dz, time_f)
+
+    col = overlay_mobs(st, zone, ox, oy, oz, dx, dy, dz, col)
+
+    -- Tapered realistic sword viewmodel with crossguard & fuller edge!
+    bind anim: f64 = state.gs_get(st, state.S_ATK_ANIM) as f64
+    var swing_x: f64 = 0.0
+    when anim > 0.0
+        swing_x = (anim / 4.0) * 0.42
+    bind bx: f64 = sx - (0.64 - swing_x)
+    bind by: f64 = sy + 0.64
+    bind rot_x: f64 = bx * 0.85 + by * 0.52
+    bind rot_y: f64 = by * 0.85 - bx * 0.52
+    when rot_y > -0.26 and rot_y < 0.60
+        bind half_w: f64 = 0.044 * math3d.clamp_f64((0.62 - rot_y) / 0.24, 0.0, 1.0)
+        when rot_y >= -0.05 and rot_y < 0.0 and math3d.abs_f64(rot_x) < 0.11
+            give math3d.rgb(218, 182, 86)
+        when rot_y < -0.05 and math3d.abs_f64(rot_x) < 0.032
+            give math3d.rgb(102, 62, 34)
+        when rot_y >= 0.0 and math3d.abs_f64(rot_x) < half_w
+            bind base_sw: i64 = sword_color_for_tier(state.gs_get(st, state.S_WEAPON_TIER))
+            when rot_x > 0.008
+                give math3d.scale_rgb(base_sw, 1.18)
+            give math3d.scale_rgb(base_sw, 0.82)
+
+    give col
+
+op put_u16_le(buf: i64, off: i64, v: i64) -> ()
+    rt_store_u8(buf, off, v & 255)
+    rt_store_u8(buf, off + 1, (v >> 8) & 255)
+
+op put_u32_le(buf: i64, off: i64, v: i64) -> ()
+    rt_store_u8(buf, off, v & 255)
+    rt_store_u8(buf, off + 1, (v >> 8) & 255)
+    rt_store_u8(buf, off + 2, (v >> 16) & 255)
+    rt_store_u8(buf, off + 3, (v >> 24) & 255)
+
+pub op render_bmp_frame(st: i64, path: text, width: i64, height: i64) -> bool
+    bind row_stride: i64 = (width * 3 + 3) & -4
+    bind pixel_bytes: i64 = row_stride * height
+    bind total_bytes: i64 = 54 + pixel_bytes
+    bind buf: i64 = rt_heap_alloc(total_bytes)
+
+    var hi: i64 = 0
+    loop while hi < 54
+        rt_store_u8(buf, hi, 0)
+        hi += 1
+
+    rt_store_u8(buf, 0, 66)
+    rt_store_u8(buf, 1, 77)
+    put_u32_le(buf, 2, total_bytes)
+    put_u32_le(buf, 10, 54)
+    put_u32_le(buf, 14, 40)
+    put_u32_le(buf, 18, width)
+    put_u32_le(buf, 22, height)
+    put_u16_le(buf, 26, 1)
+    put_u16_le(buf, 28, 24)
+    put_u32_le(buf, 34, pixel_bytes)
+
+    bind time_f: f64 = (state.gs_get(st, state.S_TICK) as f64) * 0.25
+    bind hp_frac: f64 = math3d.clamp_f64((state.gs_get(st, state.S_HP) as f64) / (state.gs_get(st, state.S_MAX_HP) as f64), 0.0, 1.0)
+    bind st_frac: f64 = math3d.clamp_f64((state.gs_get(st, state.S_STAM) as f64) / (state.gs_get(st, state.S_MAX_STAM) as f64), 0.0, 1.0)
+    bind hu_frac: f64 = math3d.clamp_f64((state.gs_get(st, state.S_HUNGER) as f64) / 100.0, 0.0, 1.0)
+    bind hp_end: i64 = 18 + (hp_frac * 140.0) as i64
+    bind st_end: i64 = 18 + (st_frac * 140.0) as i64
+    bind hu_end: i64 = 18 + (hu_frac * 140.0) as i64
+
+    bind inv_w: f64 = 2.0 / (width as f64)
+    bind inv_h: f64 = 2.0 / (height as f64)
+
+    var y: i64 = 0
+    loop while y < height
+        bind sy: f64 = ((y as f64) * inv_h) - 1.0
+        bind row_off: i64 = 54 + y * row_stride
+        var x: i64 = 0
+        loop while x < width
+            bind sx: f64 = ((x as f64) * inv_w) - 1.0
+            var c: i64 = sample_scene_pixel(st, sx, sy, time_f)
+
+            bind top_y: i64 = height - 1 - y
+            when top_y >= 12 and top_y <= 22 and x >= 16 and x <= 160
+                c = math3d.rgb(22, 26, 32)
+                when x >= 18 and x <= hp_end and top_y >= 14 and top_y <= 20
+                    c = math3d.rgb(228, 62, 62)
+            else when top_y >= 26 and top_y <= 34 and x >= 16 and x <= 160
+                c = math3d.rgb(22, 26, 32)
+                when x >= 18 and x <= st_end and top_y >= 28 and top_y <= 32
+                    c = math3d.rgb(58, 214, 128)
+            else when top_y >= 38 and top_y <= 45 and x >= 16 and x <= 160
+                c = math3d.rgb(22, 26, 32)
+                when x >= 18 and x <= hu_end and top_y >= 40 and top_y <= 43
+                    c = math3d.rgb(244, 182, 56)
+
+            bind cx_d: i64 = math3d.abs_i64(x - width / 2)
+            bind cy_d: i64 = math3d.abs_i64(y - height / 2)
+            when (cx_d <= 5 and cy_d == 0) or (cy_d <= 5 and cx_d == 0)
+                c = math3d.rgb(248, 255, 240)
+
+            bind po: i64 = row_off + x * 3
+            rt_store_u8(buf, po, math3d.rgb_b(c))
+            rt_store_u8(buf, po + 1, math3d.rgb_g(c))
+            rt_store_u8(buf, po + 2, math3d.rgb_r(c))
+            x += 1
+        y += 1
+
+    bind pbuf: i64 = math3d.cstr_new(path)
+    bind fd: i64 = rt_open_write(pbuf)
+    rt_heap_free(pbuf)
+    var ok: bool = false
+    when fd >= 0
+        bind wr: i64 = rt_write_fd(fd, buf, total_bytes)
+        rt_close(fd)
+        ok = wr == total_bytes
+    rt_heap_free(buf)
+    state.gs_add(st, state.S_FRAMES, 1)
+    when ok
+        state.set_event(st, state.EV_RENDER_BMP, width, height)
+    give ok
+
+op append_ansi_color(buf: i64, len: i64, is_fg: bool, c: i64) -> i64
+    var p: i64 = rt_buf_append_byte(buf, len, 27)
+    p = rt_buf_append_byte(buf, p, 91)
+    when is_fg
+        p = rt_buf_append_cstr(buf, p, "38;2;")
+    else
+        p = rt_buf_append_cstr(buf, p, "48;2;")
+    p = rt_buf_append_i64(buf, p, math3d.rgb_r(c))
+    p = rt_buf_append_byte(buf, p, 59)
+    p = rt_buf_append_i64(buf, p, math3d.rgb_g(c))
+    p = rt_buf_append_byte(buf, p, 59)
+    p = rt_buf_append_i64(buf, p, math3d.rgb_b(c))
+    p = rt_buf_append_byte(buf, p, 109)
+    give p
+
+pub op render_ansi_viewport(st: i64) -> ()
+    bind w: i64 = 72
+    bind rows: i64 = 20
+    bind h: i64 = rows * 2
+    bind buf: i64 = rt_heap_alloc(131072)
+    var p: i64 = 0
+    p = rt_buf_append_byte(buf, p, 27)
+    p = rt_buf_append_cstr(buf, p, "[H")
+
+    bind time_f: f64 = (state.gs_get(st, state.S_TICK) as f64) * 0.25
+    bind inv_w: f64 = 2.0 / (w as f64)
+    bind inv_h: f64 = 2.0 / (h as f64)
+
+    var r: i64 = 0
+    loop while r < rows
+        bind y_top: i64 = (h - 1) - (r * 2)
+        bind y_bot: i64 = y_top - 1
+        bind sy_top: f64 = ((y_top as f64) * inv_h) - 1.0
+        bind sy_bot: f64 = ((y_bot as f64) * inv_h) - 1.0
+        var x: i64 = 0
+        loop while x < w
+            bind sx: f64 = ((x as f64) * inv_w) - 1.0
+            bind ct: i64 = sample_scene_pixel(st, sx, sy_top, time_f)
+            bind cb: i64 = sample_scene_pixel(st, sx, sy_bot, time_f)
+            p = append_ansi_color(buf, p, true, ct)
+            p = append_ansi_color(buf, p, false, cb)
+            p = rt_buf_append_byte(buf, p, 226)
+            p = rt_buf_append_byte(buf, p, 150)
+            p = rt_buf_append_byte(buf, p, 128)
+            x += 1
+        p = rt_buf_append_byte(buf, p, 27)
+        p = rt_buf_append_cstr(buf, p, "[0m\n")
+        r += 1
+
+    rt_write_fd(1, buf, p)
+    rt_heap_free(buf)
+    state.gs_add(st, state.S_FRAMES, 1)

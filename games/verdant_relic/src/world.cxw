@@ -1,0 +1,179 @@
+-- 3D World Topology, Architecture Bounds, Pillar Collision & Zone Transitions.
+-- Every zone uses clean realistic architectural proportions (in millimeters, 1000 = 1.0m).
+unit game.world
+
+use game.math3d
+use game.state
+
+-- Returns zone horizontal bounding box: half_w (X in [-hw, hw])
+pub op zone_half_w(zone: i64) -> i64
+    when zone == state.ZONE_FALLS
+        give 17000
+    when zone == state.ZONE_TOWN
+        give 13000
+    when zone == state.ZONE_INN
+        give 8200
+    when zone == state.ZONE_SMITHY
+        give 9200
+    when zone == state.ZONE_DUNGEON_1
+        give 8200
+    when zone == state.ZONE_DUNGEON_2
+        give 8800
+    give 10200
+
+pub op zone_min_z(zone: i64) -> i64
+    when zone == state.ZONE_FALLS
+        give -3000
+    when zone == state.ZONE_TOWN
+        give -3000
+    give -1200
+
+pub op zone_max_z(zone: i64) -> i64
+    when zone == state.ZONE_FALLS
+        give 20500
+    when zone == state.ZONE_TOWN
+        give 20800
+    when zone == state.ZONE_INN
+        give 12800
+    when zone == state.ZONE_SMITHY
+        give 13800
+    when zone == state.ZONE_DUNGEON_1
+        give 20800
+    when zone == state.ZONE_DUNGEON_2
+        give 21800
+    give 22800
+
+pub op is_indoor_zone(zone: i64) -> bool
+    give zone == state.ZONE_INN or zone == state.ZONE_DUNGEON_1 or zone == state.ZONE_DUNGEON_2 or zone == state.ZONE_DUNGEON_3
+
+pub op is_dungeon_zone(zone: i64) -> bool
+    give zone == state.ZONE_DUNGEON_1 or zone == state.ZONE_DUNGEON_2 or zone == state.ZONE_DUNGEON_3
+
+-- Circle-circle collision test in millimeters (used for pillars, statues, altars, tables)
+op hits_cylinder(px: i64, pz: i64, cx: i64, cz: i64, radius: i64) -> bool
+    bind dx: i64 = px - cx
+    bind dz: i64 = pz - cz
+    bind r: i64 = radius + 420
+    give (dx * dx + dz * dz) < (r * r)
+
+-- Accurate architectural collision check for every zone
+pub op is_blocked(zone: i64, px: i64, pz: i64) -> bool
+    bind hw: i64 = zone_half_w(zone)
+    bind minz: i64 = zone_min_z(zone)
+    bind maxz: i64 = zone_max_z(zone)
+    when px < (0 - hw) or px > hw or pz < minz or pz > maxz
+        give true
+
+    when zone == state.ZONE_FALLS
+        -- Deep cliff rock shoulders flanking the waterfall
+        when pz > 17500 and math3d.abs_i64(px) > 6500
+            give true
+        -- Relic stone pedestal in the emerald pond
+        when hits_cylinder(px, pz, 0, 10000, 650)
+            give true
+        give false
+
+    when zone == state.ZONE_TOWN
+        -- Sunspire courtyard colonnade pillars (symmetric classical spacing)
+        when hits_cylinder(px, pz, -7000, 4000, 600) or hits_cylinder(px, pz, 7000, 4000, 600)
+            give true
+        when hits_cylinder(px, pz, -7000, 11000, 600) or hits_cylinder(px, pz, 7000, 11000, 600)
+            give true
+        -- Central fountain
+        when hits_cylinder(px, pz, 0, 8000, 1450)
+            give true
+        give false
+
+    when zone == state.ZONE_INN
+        -- Bar counter & support timber columns
+        when pz > 9200 and pz < 10400 and math3d.abs_i64(px) < 4200
+            give true
+        when hits_cylinder(px, pz, -4500, 5000, 750) or hits_cylinder(px, pz, 4500, 5000, 750)
+            give true
+        give false
+
+    when zone == state.ZONE_SMITHY
+        -- Forge furnace & sparring dummy base
+        when hits_cylinder(px, pz, -4800, 9500, 1250)
+            give true
+        when hits_cylinder(px, pz, 4500, 8500, 550)
+            give true
+        give false
+
+    when zone == state.ZONE_DUNGEON_1
+        -- Sunken Vestibule symmetric stone pillars
+        when hits_cylinder(px, pz, -5000, 4500, 700) or hits_cylinder(px, pz, 5000, 4500, 700)
+            give true
+        when hits_cylinder(px, pz, -5000, 9500, 700) or hits_cylinder(px, pz, 5000, 9500, 700)
+            give true
+        when hits_cylinder(px, pz, -5000, 14500, 700) or hits_cylinder(px, pz, 5000, 14500, 700)
+            give true
+        give false
+
+    when zone == state.ZONE_DUNGEON_2
+        -- Pillared Nave massive fluted columns
+        when hits_cylinder(px, pz, -5400, 4500, 850) or hits_cylinder(px, pz, 5400, 4500, 850)
+            give true
+        when hits_cylinder(px, pz, -5400, 10000, 850) or hits_cylinder(px, pz, 5400, 10000, 850)
+            give true
+        when hits_cylinder(px, pz, -5400, 15500, 850) or hits_cylinder(px, pz, 5400, 15500, 850)
+            give true
+        give false
+
+    when zone == state.ZONE_DUNGEON_3
+        -- Wyvern Sanctum flanking obelisks
+        when hits_cylinder(px, pz, -6800, 6000, 800) or hits_cylinder(px, pz, 6800, 6000, 800)
+            give true
+        when hits_cylinder(px, pz, -6800, 13000, 800) or hits_cylinder(px, pz, 6800, 13000, 800)
+            give true
+        give false
+
+    give false
+
+-- Teleport player cleanly to a destination zone with safe facing direction
+pub op enter_zone(st: i64, zone: i64, x: i64, z: i64, yaw: i64) -> ()
+    state.gs_set(st, state.S_ZONE, zone)
+    state.gs_set(st, state.S_PX, x)
+    state.gs_set(st, state.S_PY, 1600)
+    state.gs_set(st, state.S_PZ, z)
+    state.gs_set(st, state.S_VY, 0)
+    state.gs_set(st, state.S_YAW, math3d.wrap_mdeg(yaw))
+    state.gs_set(st, state.S_ON_GROUND, 1)
+    state.gs_set(st, state.S_MODE, state.MODE_EXPLORE)
+    state.set_event(st, state.EV_ZONE_ENTER, zone, 0)
+
+-- Check proximity to any NPC or portal (squared distance helper in meters^2 * 1e6)
+pub op dist_mm(x1: i64, z1: i64, x2: i64, z2: i64) -> i64
+    bind dx: i64 = x1 - x2
+    bind dz: i64 = z1 - z2
+    give math3d.isqrt_i64(dx * dx + dz * dz)
+
+-- Respawn monsters in a cleared zone when the player chooses to hunt again (free will!)
+pub op respawn_zone_mobs(st: i64, zone: i64) -> ()
+    when zone == state.ZONE_FALLS
+        state.spawn_mob(st, 0, state.MOB_GOBLIN, state.ZONE_FALLS, -4500, 11000)
+        state.spawn_mob(st, 1, state.MOB_GOBLIN, state.ZONE_FALLS, 5500, 12500)
+        state.spawn_mob(st, 2, state.MOB_WOLF, state.ZONE_FALLS, 1500, 16500)
+    when zone == state.ZONE_DUNGEON_1
+        state.spawn_mob(st, 3, state.MOB_GOBLIN, state.ZONE_DUNGEON_1, -3500, 10000)
+        state.spawn_mob(st, 4, state.MOB_WOLF, state.ZONE_DUNGEON_1, 3500, 12000)
+        state.spawn_mob(st, 5, state.MOB_SKELETON, state.ZONE_DUNGEON_1, 0, 17500)
+    when zone == state.ZONE_DUNGEON_2
+        state.spawn_mob(st, 6, state.MOB_SKELETON, state.ZONE_DUNGEON_2, -4000, 10500)
+        state.spawn_mob(st, 7, state.MOB_SKELETON, state.ZONE_DUNGEON_2, 4000, 12000)
+        state.spawn_mob(st, 8, state.MOB_GOLEM, state.ZONE_DUNGEON_2, 0, 18000)
+    when zone == state.ZONE_DUNGEON_3
+        state.spawn_mob(st, 9, state.MOB_GOLEM, state.ZONE_DUNGEON_3, -4500, 13000)
+        state.spawn_mob(st, 10, state.MOB_GOLEM, state.ZONE_DUNGEON_3, 4500, 13000)
+        when state.gs_get(st, state.S_BOSS_DEFEATED) == 0
+            state.spawn_mob(st, 11, state.MOB_WYVERN, state.ZONE_DUNGEON_3, 0, 19500)
+
+-- Count alive monsters in current zone
+pub op count_zone_mobs(st: i64, zone: i64) -> i64
+    var n: i64 = 0
+    var i: i64 = 0
+    loop while i < state.MAX_MOBS
+        when state.mob_get(st, i, state.M_ZONE) == zone and state.mob_get(st, i, state.M_TYPE) != state.MOB_NONE and state.mob_get(st, i, state.M_HP) > 0
+            n += 1
+        i += 1
+    give n

@@ -1,0 +1,346 @@
+-- Full Player Control, Camera Aiming, Physics, Combat Accuracy, Monster AI, Level-Up & Head Drops.
+-- 100% pure CXW (zero libc, zero external runtime).
+unit game.combat
+
+use game.math3d
+use game.state
+use game.world
+
+-- Move player along camera-relative forward/right vector with slide collision accuracy
+pub op move_player(st: i64, forward_mm: i64, strafe_mm: i64) -> bool
+    bind yaw: i64 = state.gs_get(st, state.S_YAW)
+    bind sy: i64 = math3d.sin_mdeg_mm(yaw)
+    bind cy: i64 = math3d.cos_mdeg_mm(yaw)
+    -- Forward = (sin(yaw), cos(yaw)), Right = (cos(yaw), -sin(yaw))
+    bind dx: i64 = ((forward_mm * sy) + (strafe_mm * cy)) / 1000
+    bind dz: i64 = ((forward_mm * cy) - (strafe_mm * sy)) / 1000
+
+    bind zone: i64 = state.gs_get(st, state.S_ZONE)
+    bind px: i64 = state.gs_get(st, state.S_PX)
+    bind pz: i64 = state.gs_get(st, state.S_PZ)
+    var moved: bool = false
+
+    -- Independent axis sliding so wall movement feels crisp and never snags
+    bind nx: i64 = px + dx
+    when world.is_blocked(zone, nx, pz) == false
+        state.gs_set(st, state.S_PX, nx)
+        moved = true
+    bind cur_x: i64 = state.gs_get(st, state.S_PX)
+    bind nz: i64 = pz + dz
+    when world.is_blocked(zone, cur_x, nz) == false
+        state.gs_set(st, state.S_PZ, nz)
+        moved = true
+    give moved
+
+pub op turn_player(st: i64, delta_mdeg: i64) -> ()
+    bind ny: i64 = math3d.wrap_mdeg(state.gs_get(st, state.S_YAW) + delta_mdeg)
+    state.gs_set(st, state.S_YAW, ny)
+
+pub op pitch_player(st: i64, delta_mdeg: i64) -> ()
+    bind np: i64 = math3d.clamp_i64(state.gs_get(st, state.S_PITCH) + delta_mdeg, -28000, 28000)
+    state.gs_set(st, state.S_PITCH, np)
+
+pub op jump_player(st: i64) -> bool
+    when state.gs_get(st, state.S_ON_GROUND) == 1 and state.gs_get(st, state.S_STAM) >= 10
+        state.gs_set(st, state.S_VY, 620)
+        state.gs_set(st, state.S_ON_GROUND, 0)
+        state.gs_add(st, state.S_STAM, -10)
+        give true
+    give false
+
+-- Quick tactical dodge dash forward + brief invulnerability/parry window
+pub op dodge_roll(st: i64) -> bool
+    when state.gs_get(st, state.S_DASH_CD) > 0 or state.gs_get(st, state.S_STAM) < 18
+        give false
+    state.gs_add(st, state.S_STAM, -18)
+    state.gs_set(st, state.S_DASH_CD, 3)
+    state.gs_set(st, state.S_PARRY_TICKS, 2)
+    move_player(st, 2200, 0)
+    state.set_event(st, state.EV_DODGE, 0, 0)
+    give true
+
+pub op parry_stance(st: i64) -> bool
+    when state.gs_get(st, state.S_STAM) < 12
+        give false
+    state.gs_add(st, state.S_STAM, -12)
+    state.gs_set(st, state.S_PARRY_TICKS, 3)
+    state.set_event(st, state.EV_PARRY, 0, 0)
+    give true
+
+-- Compute effective attack power from Strength + Sword Tier + Upgrade Level + Inn Well-Fed buff
+pub op player_attack_power(st: i64) -> i64
+    bind str_stat: i64 = state.gs_get(st, state.S_STR)
+    bind tier: i64 = state.gs_get(st, state.S_WEAPON_TIER)
+    bind upg: i64 = state.gs_get(st, state.S_WEAPON_UPG)
+    bind base: i64 = state.weapon_base_dmg(tier) + (upg * 7) + (str_stat * 2)
+    when state.gs_get(st, state.S_WELL_FED) > 0
+        give (base * 12) / 10
+    give base
+
+-- Check if target (mx, mz) is inside player's forward facing cone & attack range
+pub op in_attack_cone(st: i64, mx: i64, mz: i64, max_range_mm: i64, min_dot_mm: i64) -> bool
+    bind dx: i64 = mx - state.gs_get(st, state.S_PX)
+    bind dz: i64 = mz - state.gs_get(st, state.S_PZ)
+    bind dist: i64 = math3d.isqrt_i64(dx * dx + dz * dz)
+    when dist > max_range_mm
+        give false
+    when dist < 500
+        give true
+    bind yaw: i64 = state.gs_get(st, state.S_YAW)
+    bind fx: i64 = math3d.sin_mdeg_mm(yaw)
+    bind fz: i64 = math3d.cos_mdeg_mm(yaw)
+    -- Normalized dot product scaled by 1000
+    bind dot_mm: i64 = ((dx * fx) + (dz * fz)) / dist
+    give dot_mm >= min_dot_mm
+
+-- Award XP and process multi-level ups cleanly
+pub op award_xp(st: i64, amount: i64) -> bool
+    var xp: i64 = state.gs_add(st, state.S_XP, amount)
+    var leveled: bool = false
+    loop while xp >= state.gs_get(st, state.S_XP_NEXT)
+        bind req: i64 = state.gs_get(st, state.S_XP_NEXT)
+        xp = xp - req
+        state.gs_set(st, state.S_XP, xp)
+        bind nl: i64 = state.gs_add(st, state.S_LEVEL, 1)
+        state.gs_set(st, state.S_XP_NEXT, nl * 100)
+        state.gs_add(st, state.S_MAX_HP, 20)
+        state.gs_add(st, state.S_MAX_STAM, 10)
+        state.gs_add(st, state.S_STR, 3)
+        state.gs_add(st, state.S_AGI, 2)
+        state.gs_add(st, state.S_DEF, 2)
+        state.gs_set(st, state.S_HP, state.gs_get(st, state.S_MAX_HP))
+        state.gs_set(st, state.S_STAM, state.gs_get(st, state.S_MAX_STAM))
+        state.set_event(st, state.EV_LEVEL_UP, nl, 0)
+        leveled = true
+    give leveled
+
+-- Collect monster head trophy into player bag
+pub op add_monster_head(st: i64, mtype: i64) -> ()
+    when mtype == state.MOB_GOBLIN
+        state.gs_add(st, state.S_HEAD_GOBLIN, 1)
+    else when mtype == state.MOB_WOLF
+        state.gs_add(st, state.S_HEAD_WOLF, 1)
+    else when mtype == state.MOB_SKELETON
+        state.gs_add(st, state.S_HEAD_SKELETON, 1)
+    else when mtype == state.MOB_GOLEM
+        state.gs_add(st, state.S_HEAD_GOLEM, 1)
+    else when mtype == state.MOB_WYVERN
+        state.gs_add(st, state.S_HEAD_WYVERN, 1)
+        state.gs_set(st, state.S_BOSS_DEFEATED, 1)
+        state.gs_set(st, state.S_RELIC_FOUND, 1)
+        state.gs_set(st, state.S_CHAPTER, 5)
+        state.gs_set(st, state.S_ALIVE, 2)
+
+-- Execute a player melee attack: kind=1 light slash (fast, low stam), kind=2 heavy cleave (wide, high dmg)
+pub op player_attack(st: i64, kind: i64) -> bool
+    when state.gs_get(st, state.S_ALIVE) != 1
+        give false
+    var stam_cost: i64 = 10
+    var range_mm: i64 = 3800
+    var cone_dot: i64 = 450
+    var dmg_mul: i64 = 10
+    when kind == 2
+        stam_cost = 24
+        range_mm = 4500
+        cone_dot = 250
+        dmg_mul = 17
+    when state.gs_get(st, state.S_STAM) < stam_cost
+        state.gs_set(st, state.S_COMBAT_FLAG, 3)
+        state.set_event(st, state.EV_MISS, 3, 0)
+        give false
+
+    state.gs_add(st, state.S_STAM, 0 - stam_cost)
+    state.gs_set(st, state.S_ATK_TYPE, kind)
+    state.gs_set(st, state.S_ATK_ANIM, 4)
+    state.gs_set(st, state.S_ATK_CD, 1)
+    when state.gs_get(st, state.S_HUNGER) > 0
+        when (state.gs_get(st, state.S_TICK) % 4) == 0
+            state.gs_add(st, state.S_HUNGER, -1)
+
+    bind zone: i64 = state.gs_get(st, state.S_ZONE)
+    var best_idx: i64 = -1
+    var best_dist: i64 = 999999
+    var i: i64 = 0
+    loop while i < state.MAX_MOBS
+        when state.mob_get(st, i, state.M_ZONE) == zone and state.mob_get(st, i, state.M_TYPE) != state.MOB_NONE and state.mob_get(st, i, state.M_HP) > 0
+            bind mx: i64 = state.mob_get(st, i, state.M_X)
+            bind mz: i64 = state.mob_get(st, i, state.M_Z)
+            when in_attack_cone(st, mx, mz, range_mm, cone_dot)
+                bind d: i64 = world.dist_mm(state.gs_get(st, state.S_PX), state.gs_get(st, state.S_PZ), mx, mz)
+                when d < best_dist
+                    best_dist = d
+                    best_idx = i
+        i += 1
+
+    when best_idx < 0
+        state.gs_set(st, state.S_COMBO, 0)
+        state.gs_set(st, state.S_COMBAT_FLAG, 1)
+        state.gs_set(st, state.S_LAST_HIT_DMG, 0)
+        state.set_event(st, state.EV_MISS, 1, 0)
+        give false
+
+    bind mtype: i64 = state.mob_get(st, best_idx, state.M_TYPE)
+    var raw_dmg: i64 = (player_attack_power(st) * dmg_mul) / 10
+    -- Hunger penalty if starving
+    when state.gs_get(st, state.S_HUNGER) < 20
+        raw_dmg = (raw_dmg * 7) / 10
+    -- Critical hit chance from Agility
+    bind crit_chance: i64 = math3d.clamp_i64(8 + state.gs_get(st, state.S_AGI), 8, 45)
+    bind is_crit: bool = state.next_rand(st, 100) < crit_chance
+    when is_crit
+        raw_dmg = (raw_dmg * 16) / 10
+    when raw_dmg < 4
+        raw_dmg = 4
+
+    bind combo: i64 = state.gs_add(st, state.S_COMBO, 1)
+    when combo > state.gs_get(st, state.S_BEST_COMBO)
+        state.gs_set(st, state.S_BEST_COMBO, combo)
+
+    bind new_hp: i64 = state.mob_get(st, best_idx, state.M_HP) - raw_dmg
+    state.mob_set(st, best_idx, state.M_HP, new_hp)
+    state.gs_set(st, state.S_LAST_HIT_DMG, raw_dmg)
+    state.gs_set(st, state.S_COMBAT_FLAG, 0)
+
+    -- Knockback slightly along player facing
+    bind yaw: i64 = state.gs_get(st, state.S_YAW)
+    bind kx: i64 = state.mob_get(st, best_idx, state.M_X) + (math3d.sin_mdeg_mm(yaw) * 450) / 1000
+    bind kz: i64 = state.mob_get(st, best_idx, state.M_Z) + (math3d.cos_mdeg_mm(yaw) * 450) / 1000
+    when world.is_blocked(zone, kx, kz) == false
+        state.mob_set(st, best_idx, state.M_X, kx)
+        state.mob_set(st, best_idx, state.M_Z, kz)
+
+    when new_hp <= 0
+        -- Monster defeated! Collect its head & award XP
+        state.mob_set(st, best_idx, state.M_HP, 0)
+        state.mob_set(st, best_idx, state.M_TYPE, state.MOB_NONE)
+        state.mob_set(st, best_idx, state.M_TELEGRAPH, 0)
+        state.gs_add(st, state.S_KILLS, 1)
+        add_monster_head(st, mtype)
+        bind xp_gain: i64 = state.mob_xp(mtype)
+        bind did_lvl: bool = award_xp(st, xp_gain)
+        when mtype == state.MOB_WYVERN
+            state.set_event(st, state.EV_BOSS_WIN, xp_gain, state.gs_get(st, state.S_LEVEL))
+        else when did_lvl
+            state.set_event(st, state.EV_LEVEL_UP, state.gs_get(st, state.S_LEVEL), mtype)
+        else
+            state.set_event(st, state.EV_KILL_HEAD, mtype, xp_gain)
+        -- Update dungeon floor clear flags
+        when zone == state.ZONE_DUNGEON_1 and world.count_zone_mobs(st, state.ZONE_DUNGEON_1) == 0
+            state.gs_set(st, state.S_F1_CLEARED, 1)
+        when zone == state.ZONE_DUNGEON_2 and world.count_zone_mobs(st, state.ZONE_DUNGEON_2) == 0
+            state.gs_set(st, state.S_F2_CLEARED, 1)
+        give true
+
+    when is_crit
+        state.set_event(st, state.EV_CRIT, raw_dmg, mtype)
+    else
+        state.set_event(st, state.EV_HIT, raw_dmg, mtype)
+    give true
+
+pub op drink_potion(st: i64) -> bool
+    when state.gs_get(st, state.S_POTIONS) <= 0
+        give false
+    when state.gs_get(st, state.S_HP) >= state.gs_get(st, state.S_MAX_HP)
+        give false
+    state.gs_add(st, state.S_POTIONS, -1)
+    bind heal: i64 = 55
+    bind nhp: i64 = math3d.clamp_i64(state.gs_get(st, state.S_HP) + heal, 0, state.gs_get(st, state.S_MAX_HP))
+    state.gs_set(st, state.S_HP, nhp)
+    state.set_event(st, state.EV_POTION_HEAL, heal, nhp)
+    give true
+
+-- Advance world physics, timers, stamina regen, hunger, and monster AI by 1 tick
+pub op step_world(st: i64) -> ()
+    state.gs_add(st, state.S_TICK, 1)
+    -- Cooldowns & animation timers
+    when state.gs_get(st, state.S_DASH_CD) > 0
+        state.gs_add(st, state.S_DASH_CD, -1)
+    when state.gs_get(st, state.S_PARRY_TICKS) > 0
+        state.gs_add(st, state.S_PARRY_TICKS, -1)
+    when state.gs_get(st, state.S_ATK_CD) > 0
+        state.gs_add(st, state.S_ATK_CD, -1)
+    when state.gs_get(st, state.S_ATK_ANIM) > 0
+        state.gs_add(st, state.S_ATK_ANIM, -1)
+    when state.gs_get(st, state.S_WELL_FED) > 0
+        state.gs_add(st, state.S_WELL_FED, -1)
+
+    -- Vertical jump physics
+    when state.gs_get(st, state.S_ON_GROUND) == 0
+        bind vy: i64 = state.gs_get(st, state.S_VY) - 240
+        bind ny: i64 = state.gs_get(st, state.S_PY) + vy
+        when ny <= 1600
+            state.gs_set(st, state.S_PY, 1600)
+            state.gs_set(st, state.S_VY, 0)
+            state.gs_set(st, state.S_ON_GROUND, 1)
+        else
+            state.gs_set(st, state.S_PY, ny)
+            state.gs_set(st, state.S_VY, vy)
+
+    -- Stamina regen (faster when well-fed from Inn!)
+    var regen: i64 = 12
+    when state.gs_get(st, state.S_WELL_FED) > 0
+        regen = 18
+        bind nhp: i64 = math3d.clamp_i64(state.gs_get(st, state.S_HP) + 2, 0, state.gs_get(st, state.S_MAX_HP))
+        state.gs_set(st, state.S_HP, nhp)
+    when state.gs_get(st, state.S_HUNGER) < 20
+        regen = 6
+    state.gs_set(st, state.S_STAM, math3d.clamp_i64(state.gs_get(st, state.S_STAM) + regen, 0, state.gs_get(st, state.S_MAX_STAM)))
+
+    -- Monster AI inside current zone
+    bind zone: i64 = state.gs_get(st, state.S_ZONE)
+    bind px: i64 = state.gs_get(st, state.S_PX)
+    bind pz: i64 = state.gs_get(st, state.S_PZ)
+    var i: i64 = 0
+    loop while i < state.MAX_MOBS
+        bind mtype: i64 = state.mob_get(st, i, state.M_TYPE)
+        when mtype != state.MOB_NONE and state.mob_get(st, i, state.M_ZONE) == zone and state.mob_get(st, i, state.M_HP) > 0
+            bind mx: i64 = state.mob_get(st, i, state.M_X)
+            bind mz: i64 = state.mob_get(st, i, state.M_Z)
+            bind d: i64 = world.dist_mm(px, pz, mx, mz)
+            -- Aggro & chase player within 11m
+            when d < 11000 and d > 2100
+                var speed: i64 = 950
+                when mtype == state.MOB_WOLF
+                    speed = 1350
+                else when mtype == state.MOB_GOLEM
+                    speed = 700
+                else when mtype == state.MOB_WYVERN
+                    speed = 1150
+                bind nx: i64 = mx + ((px - mx) * speed) / d
+                bind nz: i64 = mz + ((pz - mz) * speed) / d
+                when world.is_blocked(zone, nx, nz) == false
+                    state.mob_set(st, i, state.M_X, nx)
+                    state.mob_set(st, i, state.M_Z, nz)
+                state.mob_set(st, i, state.M_TELEGRAPH, 0)
+            else when d <= 2400
+                -- In melee range: telegraph on one tick so player can parry/dodge, strike next!
+                bind tele: i64 = state.mob_get(st, i, state.M_TELEGRAPH)
+                bind cd: i64 = state.mob_get(st, i, state.M_CD)
+                when cd > 0
+                    state.mob_set(st, i, state.M_CD, cd - 1)
+                    state.mob_set(st, i, state.M_TELEGRAPH, 1)
+                else when tele == 0
+                    state.mob_set(st, i, state.M_TELEGRAPH, 1)
+                else
+                    -- Monster strikes!
+                    state.mob_set(st, i, state.M_TELEGRAPH, 0)
+                    state.mob_set(st, i, state.M_CD, 2)
+                    when state.gs_get(st, state.S_PARRY_TICKS) > 0
+                        state.gs_set(st, state.S_LAST_TAKEN_DMG, 0)
+                        state.set_event(st, state.EV_PARRY, mtype, 0)
+                    else
+                        bind raw: i64 = state.mob_atk(mtype)
+                        bind def_v: i64 = state.gs_get(st, state.S_DEF)
+                        var taken: i64 = raw - (def_v / 2)
+                        when taken < 3
+                            taken = 3
+                        bind new_php: i64 = state.gs_get(st, state.S_HP) - taken
+                        state.gs_set(st, state.S_LAST_TAKEN_DMG, taken)
+                        when new_php <= 0
+                            state.gs_set(st, state.S_HP, 0)
+                            state.gs_set(st, state.S_ALIVE, 0)
+                            state.set_event(st, state.EV_DEAD, mtype, taken)
+                        else
+                            state.gs_set(st, state.S_HP, new_php)
+                            state.set_event(st, state.EV_PLAYER_HIT, taken, mtype)
+        i += 1

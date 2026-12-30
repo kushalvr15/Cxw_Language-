@@ -1,0 +1,230 @@
+-- Adventurers' Guild (Head Bounties & Ranks), Timberhearth Inn (Food & Rest),
+-- Ironwood Smithy (Weapons & Upgrades), Training Yard, and Story Quests.
+-- 100% pure CXW.
+unit game.economy
+
+use game.math3d
+use game.state
+use game.world
+use game.combat
+
+pub op guild_rank_from_rep(rep: i64) -> i64
+    when rep >= 1000
+        give 6
+    when rep >= 600
+        give 5
+    when rep >= 380
+        give 4
+    when rep >= 220
+        give 3
+    when rep >= 120
+        give 2
+    when rep >= 45
+        give 1
+    give 0
+
+-- Submit all collected monster heads to the Adventurers' Guild for gold & rank reputation!
+pub op submit_monster_heads(st: i64) -> i64
+    bind h_gob: i64 = state.gs_get(st, state.S_HEAD_GOBLIN)
+    bind h_wlf: i64 = state.gs_get(st, state.S_HEAD_WOLF)
+    bind h_skl: i64 = state.gs_get(st, state.S_HEAD_SKELETON)
+    bind h_gol: i64 = state.gs_get(st, state.S_HEAD_GOLEM)
+    bind h_wyv: i64 = state.gs_get(st, state.S_HEAD_WYVERN)
+    bind count: i64 = h_gob + h_wlf + h_skl + h_gol + h_wyv
+    when count <= 0
+        state.set_event(st, state.EV_NO_HEADS, 0, 0)
+        give 0
+
+    bind gold_gain: i64 = (h_gob * 25) + (h_wlf * 40) + (h_skl * 60) + (h_gol * 110) + (h_wyv * 500)
+    bind rep_gain: i64 = (h_gob * 15) + (h_wlf * 25) + (h_skl * 40) + (h_gol * 75) + (h_wyv * 350)
+
+    state.gs_set(st, state.S_HEAD_GOBLIN, 0)
+    state.gs_set(st, state.S_HEAD_WOLF, 0)
+    state.gs_set(st, state.S_HEAD_SKELETON, 0)
+    state.gs_set(st, state.S_HEAD_GOLEM, 0)
+    state.gs_set(st, state.S_HEAD_WYVERN, 0)
+    state.gs_add(st, state.S_HEADS_SUBMITTED, count)
+    state.gs_add(st, state.S_GOLD, gold_gain)
+    bind new_rep: i64 = state.gs_add(st, state.S_GUILD_REP, rep_gain)
+    state.gs_set(st, state.S_GUILD_JOINED, 1)
+
+    -- Advance story naturally if in Chapter 2
+    when state.gs_get(st, state.S_CHAPTER) <= 2 and state.gs_get(st, state.S_HEADS_SUBMITTED) >= 2
+        state.gs_set(st, state.S_DUNGEON_KEY, 1)
+        state.gs_set(st, state.S_CHAPTER, 3)
+
+    bind old_rank: i64 = state.gs_get(st, state.S_GUILD_RANK)
+    bind new_rank: i64 = guild_rank_from_rep(new_rep)
+    state.gs_set(st, state.S_GUILD_RANK, new_rank)
+    when new_rank > old_rank
+        state.set_event(st, state.EV_RANK_UP, new_rank, gold_gain)
+    else
+        state.set_event(st, state.EV_GUILD_SUBMIT, count, gold_gain)
+    give gold_gain
+
+-- Timberhearth Inn: Food & Drink menu
+-- item: 1 = Waterfall Tea (10g), 2 = Herb Broth (20g), 3 = Roasted Boar (35g), 4 = Adventurer's Feast + Bed (60g)
+pub op buy_inn_item(st: i64, item: i64) -> bool
+    var cost: i64 = 10
+    var hp_gain: i64 = 25
+    var hunger_gain: i64 = 20
+    var well_fed_ticks: i64 = 10
+    var is_rest: bool = false
+    when item == 2
+        cost = 20
+        hp_gain = 45
+        hunger_gain = 40
+        well_fed_ticks = 18
+    else when item == 3
+        cost = 35
+        hp_gain = 75
+        hunger_gain = 65
+        well_fed_ticks = 28
+    else when item == 4
+        cost = 60
+        hp_gain = 999
+        hunger_gain = 100
+        well_fed_ticks = 45
+        is_rest = true
+    else when item == 5
+        -- Verdant Herb Flask (healing potion)
+        cost = 25
+        when state.gs_get(st, state.S_GOLD) < cost
+            state.set_event(st, state.EV_NO_GOLD, cost, state.gs_get(st, state.S_GOLD))
+            give false
+        state.gs_add(st, state.S_GOLD, 0 - cost)
+        state.gs_add(st, state.S_POTIONS, 1)
+        state.set_event(st, state.EV_BUY_FOOD, 5, cost)
+        give true
+
+    when state.gs_get(st, state.S_GOLD) < cost
+        state.set_event(st, state.EV_NO_GOLD, cost, state.gs_get(st, state.S_GOLD))
+        give false
+
+    state.gs_add(st, state.S_GOLD, 0 - cost)
+    state.gs_set(st, state.S_HP, math3d.clamp_i64(state.gs_get(st, state.S_HP) + hp_gain, 0, state.gs_get(st, state.S_MAX_HP)))
+    state.gs_set(st, state.S_STAM, state.gs_get(st, state.S_MAX_STAM))
+    state.gs_set(st, state.S_HUNGER, math3d.clamp_i64(state.gs_get(st, state.S_HUNGER) + hunger_gain, 0, 100))
+    state.gs_add(st, state.S_WELL_FED, well_fed_ticks)
+    state.gs_add(st, state.S_INN_RESTS, 1)
+    when is_rest
+        state.set_event(st, state.EV_REST_INN, cost, state.gs_get(st, state.S_HP))
+    else
+        state.set_event(st, state.EV_BUY_FOOD, item, cost)
+    give true
+
+-- Ironwood Smithy: Purchase higher-tier sword (1..5)
+pub op buy_weapon(st: i64, tier: i64) -> bool
+    when tier < 1 or tier > 5
+        give false
+    bind cost: i64 = state.weapon_cost(tier)
+    bind bit: i64 = 1 << tier
+    bind mask: i64 = state.gs_get(st, state.S_WEAPON_MASK)
+    when (mask & bit) != 0
+        -- Already owned: equip for free!
+        state.gs_set(st, state.S_WEAPON_TIER, tier)
+        state.gs_set(st, state.S_WEAPON_UPG, 0)
+        state.set_event(st, state.EV_BUY_WEAPON, tier, 0)
+        give true
+    when state.gs_get(st, state.S_GOLD) < cost
+        state.set_event(st, state.EV_NO_GOLD, cost, state.gs_get(st, state.S_GOLD))
+        give false
+    state.gs_add(st, state.S_GOLD, 0 - cost)
+    state.gs_set(st, state.S_WEAPON_MASK, mask | bit)
+    state.gs_set(st, state.S_WEAPON_TIER, tier)
+    state.gs_set(st, state.S_WEAPON_UPG, 0)
+    state.set_event(st, state.EV_BUY_WEAPON, tier, cost)
+    give true
+
+-- Ironwood Smithy: Upgrade/sharpen currently equipped sword (+0 -> +5)
+pub op upgrade_sword_cost(st: i64) -> i64
+    bind upg: i64 = state.gs_get(st, state.S_WEAPON_UPG)
+    bind tier: i64 = state.gs_get(st, state.S_WEAPON_TIER)
+    give 35 + (upg * 30) + (tier * 20)
+
+pub op upgrade_sword(st: i64) -> bool
+    bind upg: i64 = state.gs_get(st, state.S_WEAPON_UPG)
+    when upg >= 5
+        state.set_event(st, state.EV_MAX_UPG, 5, 0)
+        give false
+    bind cost: i64 = upgrade_sword_cost(st)
+    when state.gs_get(st, state.S_GOLD) < cost
+        state.set_event(st, state.EV_NO_GOLD, cost, state.gs_get(st, state.S_GOLD))
+        give false
+    state.gs_add(st, state.S_GOLD, 0 - cost)
+    bind nu: i64 = state.gs_add(st, state.S_WEAPON_UPG, 1)
+    state.set_event(st, state.EV_UPG_SWORD, nu, cost)
+    give true
+
+-- Training Yard: Free/paid focused martial drills to raise STR, AGI, or DEF
+-- drill: 1 = Sword Form (+STR, 15g), 2 = Footwork Spar (+AGI, 15g), 3 = Shield Guard (+DEF, 15g), 4 = Free Dummy Practice (+XP)
+pub op train_hero(st: i64, drill: i64) -> bool
+    when drill == 4
+        when state.gs_get(st, state.S_STAM) < 20
+            state.set_event(st, state.EV_MISS, 3, 0)
+            give false
+        state.gs_add(st, state.S_STAM, -20)
+        state.gs_add(st, state.S_TRAIN_COUNT, 1)
+        combat.award_xp(st, 20)
+        state.set_event(st, state.EV_TRAIN, 4, 20)
+        give true
+    bind cost: i64 = 15 + (state.gs_get(st, state.S_TRAIN_COUNT) * 5)
+    when state.gs_get(st, state.S_GOLD) < cost
+        state.set_event(st, state.EV_NO_GOLD, cost, state.gs_get(st, state.S_GOLD))
+        give false
+    state.gs_add(st, state.S_GOLD, 0 - cost)
+    state.gs_add(st, state.S_TRAIN_COUNT, 1)
+    when drill == 1
+        bind nv: i64 = state.gs_add(st, state.S_STR, 3)
+        combat.award_xp(st, 25)
+        state.set_event(st, state.EV_TRAIN, 1, nv)
+    else when drill == 2
+        bind nv: i64 = state.gs_add(st, state.S_AGI, 3)
+        combat.award_xp(st, 25)
+        state.set_event(st, state.EV_TRAIN, 2, nv)
+    else
+        bind nv: i64 = state.gs_add(st, state.S_DEF, 3)
+        combat.award_xp(st, 25)
+        state.set_event(st, state.EV_TRAIN, 3, nv)
+    give true
+
+-- Story: Talk with Mira at Verdant Falls & choose your adventurer oath (free will!)
+pub op talk_to_mira(st: i64, oath: i64) -> ()
+    state.gs_set(st, state.S_TALKED_MIRA, 1)
+    when oath >= 1 and oath <= 3
+        state.gs_set(st, state.S_OATH, oath)
+        -- Oath starting blessing!
+        when oath == 1
+            state.gs_add(st, state.S_DEF, 3)
+        else when oath == 2
+            state.gs_add(st, state.S_GOLD, 25)
+        else
+            state.gs_add(st, state.S_AGI, 3)
+    when state.gs_get(st, state.S_CHAPTER) == 1
+        state.gs_set(st, state.S_CHAPTER, 2)
+    state.set_event(st, state.EV_STORY, state.gs_get(st, state.S_CHAPTER), oath)
+
+-- Unlock Dungeon Key directly at Guild if player wants to enter early (or earn via 2 heads!)
+pub op buy_dungeon_key(st: i64) -> bool
+    when state.gs_get(st, state.S_DUNGEON_KEY) == 1
+        give true
+    when state.gs_get(st, state.S_GOLD) < 50
+        state.set_event(st, state.EV_NO_GOLD, 50, state.gs_get(st, state.S_GOLD))
+        give false
+    state.gs_add(st, state.S_GOLD, -50)
+    state.gs_set(st, state.S_DUNGEON_KEY, 1)
+    when state.gs_get(st, state.S_CHAPTER) < 3
+        state.gs_set(st, state.S_CHAPTER, 3)
+    state.set_event(st, state.EV_STORY, 3, 50)
+    give true
+
+pub op story_title(chapter: i64) -> text
+    when chapter == 1
+        give "Ch.1: The Whispering Falls (Speak to Mira / Explore)"
+    when chapter == 2
+        give "Ch.2: Guild Initiate (Hunt Monsters, Submit 2 Heads)"
+    when chapter == 3
+        give "Ch.3: Crypt of Builders (Clear Dungeon F1-F2)"
+    when chapter == 4
+        give "Ch.4: Heart of the Wyvern (Slay Boss on F3)"
+    give "Epilogue: Relic Sovereign (Free Roam)"
