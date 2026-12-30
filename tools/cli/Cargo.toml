@@ -23,3 +23,6 @@ cxw-backend = { path = "../../compiler/backend" }
 cxw-linker = { path = "../../compiler/linker" }
 cxw-pkg = { path = "../../tools/package_manager" }
 cxw-fmt = { path = "../../tools/formatter" }
+cxw-c-abi = { path = "../../interop/c_abi" }
+cxw-bindgen = { path = "../../tools/bindgen" }
+cxw-converter = { path = "../../tools/converter" }

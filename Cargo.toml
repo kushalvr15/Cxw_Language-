@@ -15,6 +15,9 @@ members = [
     "compiler/linker",
     "tools/package_manager",
     "tools/formatter",
+    "interop/c_abi",
+    "tools/bindgen",
+    "tools/converter",
     "tools/cli",
 ]
 

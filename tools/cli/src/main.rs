@@ -2,6 +2,9 @@
 
 use cxw_ast::{TopItemKind, TypeExprKind};
 use cxw_backend::{emit_assembly, TargetTriple};
+use cxw_bindgen::generate_binding;
+use cxw_c_abi::{inspect_library, InteropLevel};
+use cxw_converter::convert_library;
 use cxw_diagnostics::{DiagnosticBag, SourceMap};
 use cxw_effects::check_effects;
 use cxw_fmt::format_cxw;
@@ -18,7 +21,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::{Command, ExitCode};
 
-const CXW_VERSION: &str = "0.5.0-phase5";
+const CXW_VERSION: &str = "0.6.0-phase6";
 
 fn main() -> ExitCode {
     let args: Vec<String> = env::args().skip(1).collect();
@@ -44,8 +47,11 @@ fn main() -> ExitCode {
         "inspect" => cmd_inspect(&args[1..]),
         "compile" | "build" => cmd_compile(&args[1..], false),
         "run" => cmd_compile(&args[1..], true),
+        "bind" => cmd_bind(&args[1..]),
+        "convert" | "import" => cmd_convert(&args[1..]),
+        "add" => cmd_add(&args[1..]),
+        "verify" => cmd_verify(&args[1..]),
         "doctor" => cmd_doctor(),
-        "bind" | "add" | "import" | "convert" | "verify" => not_yet_implemented(&args[0], "Phase 6"),
         other => {
             eprintln!("error: unknown command '{}'\n", other);
             print_help();
@@ -54,21 +60,13 @@ fn main() -> ExitCode {
     }
 }
 
-fn not_yet_implemented(cmd: &str, phase: &str) -> ExitCode {
-    eprintln!(
-        "error: 'cxw {}' is not yet implemented (scheduled for {}).\nRun 'cxw help' to see commands active in Phase 5.",
-        cmd, phase
-    );
-    ExitCode::from(2)
-}
-
 fn print_help() {
     println!(
         "\
 CXW Compiler & Toolchain v{CXW_VERSION}
 Independent, universal, AI-oriented programming language (zero-Python foundation).
 
-ACTIVE COMMANDS (Phases 1-5):
+ACTIVE COMMANDS (Phases 1-6):
   cxw new <name>
       Scaffold a new CXW project with cxw.toml, src/main.cxw, and tests/basic.cxw.
   cxw build [file.cxw...] [-o <out>] [--release|--debug] [--target=<triple>]
@@ -78,24 +76,29 @@ ACTIVE COMMANDS (Phases 1-5):
   cxw compile <file.cxw...> [-o <out>] [--emit=exe|obj|staticlib|dylib|asm] [--target=<triple>] [--release|--debug]
       Emit native assembly, object, static library, dynamic library, or executable.
   cxw test <file.cxw...>
-      Discover 'op test_*() -> bool' tests, compile natively, and execute them.
+      Discover 'pub op test_*() -> bool|i32' tests, compile natively, and execute them.
   cxw fmt <file.cxw...> [--check]
       Format CXW files canonically (4-space indent, LF endings, trimmed trailing space).
   cxw clean
       Remove build outputs under target/cxw.
   cxw check <file.cxw...> [--syntax-only] [--diagnostics=json]
       Run lex, parse, resolve, type-check, effects, memory/escape, and IR validation.
-  cxw inspect tokens|ast|types|ir <file.cxw...> [--opt] [--liveness] [--emit-ir=<path>]
-      Inspect compiler pipeline stages.
+  cxw inspect tokens|ast|types|ir|lib <path...> [flags]
+      Inspect compiler pipeline stages or foreign library compatibility (zero Python).
+  cxw bind <header_or_lib> [--manifest=cxw.toml] [--out=<file.cxw>] [--allow-unlisted]
+      Generate allowlist-verified foreign ABI bindings.
+  cxw convert|import <foreign_lib> [--out=<converted_dir>]
+      Discover, classify (Level A/B/C), convert or adapt a foreign library.
+  cxw add <foreign_lib> [--approve]
+      Inspect and register a verified dependency in cxw.toml.
+  cxw verify <hashes.txt>
+      Verify SHA-256 package integrity records.
   cxw doctor
       Inspect host OS/architecture, native toolchain, and zero-Python policy.
   cxw version
       Print compiler version and host target.
   cxw help
-      Show this help message.
-
-PLANNED COMMANDS (not yet implemented):
-  Phase 6: bind, add, import, convert, verify"
+      Show this help message."
     );
 }
 
@@ -840,8 +843,38 @@ fn cmd_inspect(args: &[String]) -> ExitCode {
             if !all_diags.is_empty() { report_diags(&all_diags, &sources, json_mode); }
             if all_diags.has_errors() { ExitCode::from(1) } else { ExitCode::SUCCESS }
         }
+        "lib" => {
+            match inspect_library(Path::new(files[0])) {
+                Ok(info) => {
+                    println!("library     : {}", info.name);
+                    println!("path        : {}", info.path);
+                    println!("language    : {}", info.language.as_str());
+                    println!("level       : {}", info.level.label());
+                    println!("license     : {}", info.license);
+                    println!("sha256      : {}", info.sha256);
+                    println!("functions   : {}", info.functions.len());
+                    if !info.opaque_handles.is_empty() {
+                        println!("handles     : {}", info.opaque_handles.join(", "));
+                    }
+                    if !info.system_deps.is_empty() {
+                        println!("system_deps : {}", info.system_deps.join(", "));
+                    }
+                    for r in &info.reasons {
+                        println!("reason      : {}", r);
+                    }
+                    for w in &info.security_warnings {
+                        println!("warning     : {}", w);
+                    }
+                    ExitCode::SUCCESS
+                }
+                Err(msg) => {
+                    eprintln!("error: {}", msg);
+                    ExitCode::from(1)
+                }
+            }
+        }
         other => {
-            eprintln!("error: unknown inspect mode '{}' (expected 'tokens', 'ast', 'types', or 'ir')", other);
+            eprintln!("error: unknown inspect mode '{}' (expected 'tokens', 'ast', 'types', 'ir', or 'lib')", other);
             ExitCode::from(2)
         }
     }
@@ -901,5 +934,223 @@ fn cmd_doctor() -> ExitCode {
         println!("zero-Python policy : FAIL ({} forbidden file(s) found)", py_files.len());
         for f in &py_files { println!("  - {}", f); }
         ExitCode::from(1)
+    }
+}
+
+fn cmd_bind(args: &[String]) -> ExitCode {
+    let mut lib_path: Option<&str> = None;
+    let mut out_path: Option<&str> = None;
+    let mut manifest_path = "cxw.toml";
+    let mut allow_unlisted = false;
+
+    for arg in args {
+        if arg == "--allow-unlisted" {
+            allow_unlisted = true;
+        } else if let Some(p) = arg.strip_prefix("--out=") {
+            out_path = Some(p);
+        } else if let Some(p) = arg.strip_prefix("--manifest=") {
+            manifest_path = p;
+        } else if arg.starts_with('-') {
+            eprintln!("error: unknown flag '{}'", arg);
+            return ExitCode::from(2);
+        } else {
+            lib_path = Some(arg.as_str());
+        }
+    }
+
+    let Some(lib) = lib_path else {
+        eprintln!("error: usage: cxw bind <header_or_lib> [--manifest=cxw.toml] [--out=<file.cxw>] [--allow-unlisted]");
+        return ExitCode::from(2);
+    };
+
+    let manifest = if Path::new(manifest_path).exists() {
+        match Manifest::load(Path::new(manifest_path)) {
+            Ok(m) => Some(m),
+            Err(e) => {
+                eprintln!("error: {}", e);
+                return ExitCode::from(1);
+            }
+        }
+    } else {
+        None
+    };
+
+    match generate_binding(Path::new(lib), manifest.as_ref(), !allow_unlisted) {
+        Ok(b) => {
+            if let Some(op) = out_path {
+                if let Err(e) = fs::write(op, &b.cxw_source) {
+                    eprintln!("error: failed to write '{}': {}", op, e);
+                    return ExitCode::from(1);
+                }
+                println!("wrote verified binding ({}) to {}", b.validated_abi, op);
+            } else {
+                print!("{}", b.cxw_source);
+            }
+            for w in &b.warnings {
+                eprintln!("warning: {}", w);
+            }
+            ExitCode::SUCCESS
+        }
+        Err(msg) => {
+            eprintln!("error: {}", msg);
+            ExitCode::from(1)
+        }
+    }
+}
+
+fn cmd_convert(args: &[String]) -> ExitCode {
+    let mut lib_path: Option<&str> = None;
+    let mut out_dir = PathBuf::from("converted");
+
+    for arg in args {
+        if let Some(p) = arg.strip_prefix("--out=") {
+            out_dir = PathBuf::from(p);
+        } else if arg.starts_with('-') {
+            eprintln!("error: unknown flag '{}'", arg);
+            return ExitCode::from(2);
+        } else {
+            lib_path = Some(arg.as_str());
+        }
+    }
+
+    let Some(lib) = lib_path else {
+        eprintln!("error: usage: cxw convert <foreign_lib> [--out=converted]");
+        return ExitCode::from(2);
+    };
+
+    match convert_library(Path::new(lib), &out_dir) {
+        Ok(res) => {
+            println!("converted   : {}", res.inspection.name);
+            println!("language    : {}", res.inspection.language.as_str());
+            println!("level       : {}", res.inspection.level.label());
+            println!("sha256      : {}", res.inspection.sha256);
+            println!("license     : {}", res.inspection.license);
+            if let Some(ref src) = res.converted_cxw_path {
+                println!("cxw source  : {}", src.display());
+            }
+            println!("binding     : {}", res.binding_path.display());
+            println!("report      : {}", res.report_path.display());
+            ExitCode::SUCCESS
+        }
+        Err(msg) => {
+            eprintln!("error: {}", msg);
+            ExitCode::from(1)
+        }
+    }
+}
+
+fn cmd_add(args: &[String]) -> ExitCode {
+    let mut lib_path: Option<&str> = None;
+    let mut approve = false;
+
+    for arg in args {
+        if arg == "--approve" {
+            approve = true;
+        } else if arg.starts_with('-') {
+            eprintln!("error: unknown flag '{}'", arg);
+            return ExitCode::from(2);
+        } else {
+            lib_path = Some(arg.as_str());
+        }
+    }
+
+    let Some(lib) = lib_path else {
+        eprintln!("error: usage: cxw add <foreign_lib> [--approve]");
+        return ExitCode::from(2);
+    };
+
+    let info = match inspect_library(Path::new(lib)) {
+        Ok(i) => i,
+        Err(msg) => {
+            eprintln!("error: {}", msg);
+            return ExitCode::from(1);
+        }
+    };
+
+    if info.level != InteropLevel::LevelA && !approve {
+        eprintln!(
+            "error: '{}' requires {} — review license ({}) and re-run with '--approve' to allowlist",
+            info.name,
+            info.level.label(),
+            info.license
+        );
+        return ExitCode::from(1);
+    }
+
+    let mpath = Path::new("cxw.toml");
+    let mut manifest = if mpath.exists() {
+        match Manifest::load(mpath) {
+            Ok(m) => m,
+            Err(e) => {
+                eprintln!("error: {}", e);
+                return ExitCode::from(1);
+            }
+        }
+    } else {
+        eprintln!("error: no cxw.toml found in current directory");
+        return ExitCode::from(1);
+    };
+
+    manifest
+        .dependencies
+        .insert(info.name.clone(), format!("sha256:{}", info.sha256));
+    if info.level == InteropLevel::LevelB {
+        manifest.bindings.insert(info.name.clone(), "c_abi".into());
+    }
+    if let Err(e) = manifest.save(mpath) {
+        eprintln!("error: {}", e);
+        return ExitCode::from(1);
+    }
+    println!(
+        "added '{}' ({}, sha256:{}) to cxw.toml",
+        info.name, info.level.label(), info.sha256
+    );
+    ExitCode::SUCCESS
+}
+
+fn cmd_verify(args: &[String]) -> ExitCode {
+    let Some(hashes_path) = args.first() else {
+        eprintln!("error: usage: cxw verify <hashes.txt>");
+        return ExitCode::from(2);
+    };
+
+    let content = match load_file(hashes_path) {
+        Ok(c) => c,
+        Err(msg) => {
+            eprintln!("error: {}", msg);
+            return ExitCode::from(1);
+        }
+    };
+
+    let mut checked = 0usize;
+    let mut failed = 0usize;
+    for line in content.lines() {
+        let t = line.trim();
+        if t.is_empty() || !t.starts_with("sha256 ") {
+            continue;
+        }
+        let rest = &t["sha256 ".len()..];
+        let mut parts = rest.splitn(2, "  ");
+        let Some(expected) = parts.next().map(str::trim) else { continue };
+        let Some(file) = parts.next().map(str::trim) else { continue };
+        checked += 1;
+        match Manifest::hash_file(Path::new(file)) {
+            Ok(actual) if actual == expected => println!("OK   {}", file),
+            Ok(actual) => {
+                eprintln!("FAIL {} (expected {}, got {})", file, expected, actual);
+                failed += 1;
+            }
+            Err(e) => {
+                eprintln!("FAIL {} ({})", file, e);
+                failed += 1;
+            }
+        }
+    }
+
+    println!("verify summary: {} checked, {} failed", checked, failed);
+    if failed > 0 || checked == 0 {
+        ExitCode::from(1)
+    } else {
+        ExitCode::SUCCESS
     }
 }

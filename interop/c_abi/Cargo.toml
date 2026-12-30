@@ -1,0 +1,8 @@
+[package]
+name = "cxw-c-abi"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+cxw-pkg = { path = "../../tools/package_manager" }

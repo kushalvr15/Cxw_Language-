@@ -54,7 +54,11 @@ DiagnosticBag (Human & JSON rendering)
 - `tools/formatter` (`cxw-fmt`): canonical 4-space LF formatter with `--check` mode and verbatim triple-quote handling.
 - Native `cxw test` runner: discovers `pub op test_*() -> bool|i32`, generates a native CXW harness, compiles with the freestanding backend, executes, and reports exact pass/fail counts.
 
-## Planned Stages (Phases 6–8)
-- **Phase 6**: Universal foreign-library import, Level A/B/C interop & conversion (`converted/`), `cxw bind`, security/license checks (zero Python).
+### Phase 6 — Universal Interoperability & Library Conversion (Implemented)
+- `interop/c_abi` (`cxw-c-abi`): foreign language detector (hard-blocking Python with `E0901`), license & `#include` dependency inspector, explicit LP64/x86-64 type-mapping engine (size, alignment, lease requirements), C function/prototype parser, and honest Level A/B/C classifier.
+- `tools/bindgen` (`cxw-bindgen`): allowlist-enforced (`cxw.toml [bindings]`, `E0903`) binding generator emitting verified `extern "c_abi"` / `lease shape` `.cxw` modules.
+- `tools/converter` (`cxw-converter`): automatic pipeline producing `converted/{source,modules,adapters,bindings,tests,metadata,compatibility_report.cxw}`, including real Level A C→CXW translation with automatic local `var` shadowing for mutated C parameters and differential parity verification against `gcc`.
+
+## Planned Stages (Phases 7–8)
 - **Phase 7**: GPU abstraction, `vram_pool` (6144 MB default budget), graphics/ECS, tensors & AI primitives.
 - **Phase 8**: Self-hosted CXW compiler bootstrap (`Stage-0 → Stage-1 → Stage-2`).
