@@ -1,0 +1,11 @@
+unit demo.hello
+
+use std.io
+
+const VERSION: text = "0.1.0"
+
+op main() -> i32
+    arena scratch(4096)
+        bind msg = "Hello, CXW {VERSION}!"
+        io.print(msg)
+    give 0

@@ -1,0 +1,15 @@
+[package]
+name = "cxw-cli"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "cxw"
+path = "src/main.rs"
+
+[dependencies]
+cxw-diagnostics = { path = "../../compiler/diagnostics" }
+cxw-lexer = { path = "../../compiler/lexer" }
+cxw-ast = { path = "../../compiler/ast" }
+cxw-parser = { path = "../../compiler/parser" }

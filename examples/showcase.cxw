@@ -1,0 +1,79 @@
+--{
+  CXW v0.1 Syntax Showcase
+  --{ Nested block comments are supported }--
+}--
+unit demo.showcase
+
+use std.io
+use std.net.http
+use std.ai
+use ext.graphics from "c_abi"
+
+const MAX_BATCH: usize = 64
+
+alias Score = f64
+
+shape Vec2[T: Numeric]
+    pub x: T
+    pub y: T
+
+entity Counter
+    value: i64 = 0
+
+    pub op inc(mut self, step: i64) -> i64
+        self.value += step
+        give self.value
+
+choice ParseError
+    UnexpectedToken(line: u32, found: text)
+    EndOfInput
+
+cap Serializable
+    op to_json(ref self) -> text
+
+grant Serializable for Vec2[f64]
+    op to_json(ref self) -> text
+        give "{{\"x\": {self.x}, \"y\": {self.y}}}"
+
+extern "c_abi"
+    lease shape TextureHandle
+    op acquire_texture(id: usize) -> lease TextureHandle
+
+@doc("Effect-tracked file operation")
+op load_config(path: text) -> text!io.Error with io.Read
+    bind content = io.read_text(path)?
+    give content
+
+op classify(err: ParseError) -> text
+    match err
+        case ParseError.UnexpectedToken(line, found) -> "line {line}: {found}"
+        case ParseError.EndOfInput
+            give "eof"
+
+op process_frame(raw_ptr: usize) -> i32 with unsafe_abi
+    arena frame_mem(1048576)
+        bind vertices = frame_mem.alloc_slice[Vec2[f32]](1024)
+        bind items = [
+            1,
+            2,
+            3
+        ]
+        var sum: i64 = 0
+        loop x in items
+            when x == 2
+                skip
+            sum += x as i64
+        lease tex = acquire_texture(raw_ptr)
+            give 0
+
+async op fetch_user(id: u64) -> text!http.Error with net.Client
+    bind res = await http.get("https://example.invalid/users/{id}")
+    give res.body
+
+gpu kernel vector_add(a: tensor[f32], b: tensor[f32], out: mut tensor[f32], n: usize)
+    bind idx = gpu.global_id_x()
+    when idx < n
+        out[idx] = a[idx] + b[idx]
+
+meta derive_default(target: TypeInfo)
+    give none

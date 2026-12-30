@@ -1,0 +1,6 @@
+unit invalid.syntax
+
+op broken() -> i32
+    bind ok = 1 < 2 < 3
+    bind raw = 0xZZ
+    give ok

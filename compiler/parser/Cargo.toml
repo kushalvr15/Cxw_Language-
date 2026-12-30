@@ -1,0 +1,10 @@
+[package]
+name = "cxw-parser"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+cxw-diagnostics = { path = "../diagnostics" }
+cxw-lexer = { path = "../lexer" }
+cxw-ast = { path = "../ast" }

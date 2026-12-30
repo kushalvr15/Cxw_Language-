@@ -1,0 +1,14 @@
+# CXW Implementation Roadmap & Honest Status Tracker
+
+Status values: `NOT STARTED`, `DESIGNED`, `IN PROGRESS`, `IMPLEMENTED`, `TESTED`, `VERIFIED`, `BLOCKED`.
+
+| Phase | Title | Status | Notes |
+| ---: | --- | --- | --- |
+| 1 | Language Foundation (spec, grammar, diagnostics, lexer, AST, parser, basic CLI) | `VERIFIED` | Verified on `x86_64-unknown-linux-gnu` (17/17 tests pass, 0 warnings, 0 external crates, 0 Python) |
+| 2 | Semantic Compiler (resolver, modules, types, generics, effects/capabilities) | `NOT STARTED` | Awaits Phase 1 completion & review |
+| 3 | Memory & IR (hybrid model, ownership/escape, arenas, leases, `.cxw.ir`, optimizer) | `NOT STARTED` | — |
+| 4 | Native Backend & Runtime (executable codegen, linker, modular OS-abstracted runtime) | `NOT STARTED` | Backend decision gate: zero-dep asm vs. Cranelift |
+| 5 | Standard Library & Developer Ecosystem (`std/*`, concurrency, `cxw.toml`, `fmt`, `test`) | `NOT STARTED` | — |
+| 6 | Universal Interop & Library Conversion (Level A/B/C, `cxw bind`, zero Python) | `NOT STARTED` | — |
+| 7 | GPU, Graphics & AI (`vram_pool` 6144 MB default, backends, tensors, autodiff) | `NOT STARTED` | Hardware GPU tests currently `BLOCKED` in CPU-only VM |
+| 8 | Self-Hosting & Ecosystem Independence (`Stage-0 -> Stage-1 -> Stage-2`) | `NOT STARTED` | — |
