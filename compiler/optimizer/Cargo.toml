@@ -1,0 +1,17 @@
+[package]
+name = "cxw-optimizer"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+cxw-ir = { path = "../ir" }
+
+[dev-dependencies]
+cxw-diagnostics = { path = "../diagnostics" }
+cxw-ast = { path = "../ast" }
+cxw-parser = { path = "../parser" }
+cxw-resolver = { path = "../resolver" }
+cxw-types = { path = "../types" }
+cxw-effects = { path = "../effects" }
+cxw-memory = { path = "../memory" }

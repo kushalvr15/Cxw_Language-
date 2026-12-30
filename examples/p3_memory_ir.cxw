@@ -1,0 +1,24 @@
+unit p3.demo
+
+extern "c_abi"
+    lease shape Handle
+    op open_handle(id: i64) -> lease Handle
+
+op add_pair(x: i64, y: i64) -> i64
+    give x + y
+
+op compute(flag: bool) -> i64 with unsafe_abi
+    bind base: i64 = 2 * 3 + 4
+    bind inline_sum: i64 = add_pair(base, 5)
+    bind dup1: i64 = inline_sum + 1
+    bind dup2: i64 = inline_sum + 1
+    arena outer(8192)
+        bind scratch = outer.alloc(64)
+        arena inner(1024)
+            bind tmp = inner.alloc(32)
+        lease h = open_handle(7)
+            bind msg: text = "scoped"
+    when true
+        give dup1 + dup2
+    else
+        give 0

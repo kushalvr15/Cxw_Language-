@@ -16,7 +16,10 @@ dependencies = [
  "cxw-ast",
  "cxw-diagnostics",
  "cxw-effects",
+ "cxw-ir",
  "cxw-lexer",
+ "cxw-memory",
+ "cxw-optimizer",
  "cxw-parser",
  "cxw-resolver",
  "cxw-types",
@@ -38,10 +41,45 @@ dependencies = [
 ]
 
 [[package]]
+name = "cxw-ir"
+version = "0.1.0"
+dependencies = [
+ "cxw-ast",
+ "cxw-diagnostics",
+ "cxw-memory",
+ "cxw-resolver",
+ "cxw-types",
+]
+
+[[package]]
 name = "cxw-lexer"
 version = "0.1.0"
 dependencies = [
  "cxw-diagnostics",
+]
+
+[[package]]
+name = "cxw-memory"
+version = "0.1.0"
+dependencies = [
+ "cxw-ast",
+ "cxw-diagnostics",
+ "cxw-resolver",
+ "cxw-types",
+]
+
+[[package]]
+name = "cxw-optimizer"
+version = "0.1.0"
+dependencies = [
+ "cxw-ast",
+ "cxw-diagnostics",
+ "cxw-effects",
+ "cxw-ir",
+ "cxw-memory",
+ "cxw-parser",
+ "cxw-resolver",
+ "cxw-types",
 ]
 
 [[package]]

@@ -38,8 +38,12 @@ DiagnosticBag (Human & JSON rendering)
 - `compiler/types` (`cxw-types`): canonical `Ty` representation, local inference, strict no-implicit-conversion checks (`E0402`), explicit cast validation (`E0406`), mutability checks (`E0407`), result/`fail`/`?` checks (`E0409`), match exhaustiveness (`E0408`), generic field/method substitution & specialization tracking (`Specialization`).
 - `compiler/effects` (`cxw-effects`): effect propagation (`E0501`), `extern` `unsafe_abi` boundary enforcement (`E0501`), `async`/`await` legality (`E0502`), and `cap`/`grant` method conformance (`E0503`–`E0504`).
 
-## Planned Stages (Phases 3–8)
-- **Phase 3**: 7-category hybrid memory model, ownership/borrow/escape analysis, arenas, leases, deterministic `.cxw.ir` three-address SSA-compatible IR & optimizer.
+### Phase 3 — Memory & Intermediate Representation (Implemented)
+- `compiler/memory` (`cxw-memory`): 7 memory categories (`inline_primitive`, `stack`, `heap`, `arena`, `ref_managed`, `gpu_vram`, `external_lease`), move/drop/borrow tracking (`E0601`–`E0603`), nested arena escape analysis (`E0604`), external lease escape analysis (`E0605`), and deterministic `Drop` planning.
+- `compiler/ir` (`cxw-ir`): typed three-address SSA-compatible IR, AST→IR lowering with explicit `ArenaEnter`/`ArenaAlloc`/`ArenaReset`, `LeaseAcquire`/`LeaseRelease`, `extern_call`, `drop`, GPU op definitions, debug `!loc`, validator (`E0701`–`E0704`), and byte-reproducible `.cxw.ir` serialization.
+- `compiler/optimizer` (`cxw-optimizer`): leaf function inlining, constant folding, block-local CSE, CFG simplification + dead block removal, iterated DCE, and register-allocation liveness intervals.
+
+## Planned Stages (Phases 4–8)
 - **Phase 4**: Native backend, linker, modular OS-abstracted runtime.
 - **Phase 5**: Native standard library, concurrency runtime, `cxw.toml` package manager, `fmt`, `test`.
 - **Phase 6**: Universal foreign-library import, Level A/B/C interop & conversion (`converted/`), `cxw bind`, security/license checks (zero Python).

@@ -1,7 +1,10 @@
-//! CXW Compiler & Toolchain CLI (Phase 2 — Semantic Compiler).
+//! CXW Compiler & Toolchain CLI (Phase 3 — Memory & Intermediate Representation).
 
 use cxw_diagnostics::{DiagnosticBag, SourceMap};
 use cxw_effects::check_effects;
+use cxw_ir::{lower_to_ir, validate_ir};
+use cxw_memory::analyze_memory;
+use cxw_optimizer::{format_liveness, optimize_module};
 use cxw_parser::parse_source;
 use cxw_resolver::{resolve_modules, ModuleInput};
 use cxw_types::check_types;
@@ -10,7 +13,7 @@ use std::fs;
 use std::path::Path;
 use std::process::{Command, ExitCode};
 
-const CXW_VERSION: &str = "0.2.0-phase2";
+const CXW_VERSION: &str = "0.3.0-phase3";
 
 fn main() -> ExitCode {
     let args: Vec<String> = env::args().skip(1).collect();
@@ -44,7 +47,7 @@ fn main() -> ExitCode {
 
 fn not_yet_implemented(cmd: &str, phase: &str) -> ExitCode {
     eprintln!(
-        "error: 'cxw {}' is not yet implemented (scheduled for {}).\nRun 'cxw help' to see commands active in Phase 2.",
+        "error: 'cxw {}' is not yet implemented (scheduled for {}).\nRun 'cxw help' to see commands active in Phase 3.",
         cmd, phase
     );
     ExitCode::from(2)
@@ -56,15 +59,17 @@ fn print_help() {
 CXW Compiler & Toolchain v{CXW_VERSION}
 Independent, universal, AI-oriented programming language (zero-Python foundation).
 
-ACTIVE COMMANDS (Phases 1-2):
+ACTIVE COMMANDS (Phases 1-3):
   cxw check <file.cxw...> [--syntax-only] [--diagnostics=json]
-      Lex, parse, resolve modules, type-check, and verify effects/capabilities.
+      Run lex, parse, resolve, type-check, effects, memory/escape, and IR validation.
   cxw inspect tokens <file.cxw>
       Print the tokenized stream with line and column positions.
   cxw inspect ast <file.cxw> [--diagnostics=json]
       Print the deterministic AST dump for a CXW source file.
   cxw inspect types <file.cxw...> [--diagnostics=json]
       Print resolved signatures, shapes, choices, and generic specializations.
+  cxw inspect ir <file.cxw...> [--opt] [--liveness] [--emit-ir=<out.cxw.ir>]
+      Emit deterministic, validated three-address .cxw.ir (optionally optimized).
   cxw doctor
       Inspect host OS/architecture, native toolchain, and zero-Python policy.
   cxw version
@@ -73,7 +78,6 @@ ACTIVE COMMANDS (Phases 1-2):
       Show this help message.
 
 PLANNED COMMANDS (not yet implemented):
-  Phase 3: inspect ir
   Phase 4: build, run, compile
   Phase 5: new, test, fmt, clean
   Phase 6: bind, add, import, convert, verify"
@@ -134,6 +138,10 @@ fn cmd_check(args: &[String]) -> ExitCode {
     }
 
     let mut spec_count = 0usize;
+    let mut ir_fn_count = 0usize;
+    let mut arena_count = 0u32;
+    let mut lease_count = 0u32;
+
     if !syntax_only && !all_diags.has_errors() {
         let resolved = resolve_modules(module_inputs);
         all_diags.extend(resolved.diagnostics.clone());
@@ -142,6 +150,16 @@ fn cmd_check(args: &[String]) -> ExitCode {
         all_diags.extend(types.diagnostics.clone());
         let effects = check_effects(&resolved, &types);
         all_diags.extend(effects.diagnostics);
+        let memory = analyze_memory(&resolved, &types);
+        arena_count = memory.arena_count;
+        lease_count = memory.lease_count;
+        all_diags.extend(memory.diagnostics);
+        if !all_diags.has_errors() {
+            let ir = lower_to_ir(&resolved, &types);
+            ir_fn_count = ir.functions.len();
+            let ir_diags = validate_ir(&ir);
+            all_diags.extend(ir_diags);
+        }
     }
 
     if json_mode {
@@ -162,11 +180,14 @@ fn cmd_check(args: &[String]) -> ExitCode {
         );
     } else {
         println!(
-            "ok: {} file(s), {} token(s), {} top-level item(s), {} generic specialization(s)",
+            "ok: {} file(s), {} token(s), {} item(s), {} specialization(s), {} arena(s), {} lease(s), {} IR fn(s)",
             files.len(),
             total_tokens,
             total_items,
-            spec_count
+            spec_count,
+            arena_count,
+            lease_count,
+            ir_fn_count
         );
     }
 
@@ -179,16 +200,26 @@ fn cmd_check(args: &[String]) -> ExitCode {
 
 fn cmd_inspect(args: &[String]) -> ExitCode {
     if args.len() < 2 {
-        eprintln!("error: usage: cxw inspect <tokens|ast|types> <file.cxw...> [--diagnostics=json]");
+        eprintln!("error: usage: cxw inspect <tokens|ast|types|ir> <file.cxw...> [flags]");
         return ExitCode::from(2);
     }
 
     let mode = args[0].as_str();
     let mut files: Vec<&str> = Vec::new();
     let mut json_mode = false;
+    let mut opt_mode = false;
+    let mut liveness_mode = false;
+    let mut emit_ir_path: Option<String> = None;
+
     for arg in &args[1..] {
         if arg == "--diagnostics=json" || arg == "--json" {
             json_mode = true;
+        } else if arg == "--opt" {
+            opt_mode = true;
+        } else if arg == "--liveness" {
+            liveness_mode = true;
+        } else if let Some(p) = arg.strip_prefix("--emit-ir=") {
+            emit_ir_path = Some(p.to_string());
         } else {
             files.push(arg.as_str());
         }
@@ -250,7 +281,7 @@ fn cmd_inspect(args: &[String]) -> ExitCode {
             }
             if out.diagnostics.has_errors() { ExitCode::from(1) } else { ExitCode::SUCCESS }
         }
-        "types" => {
+        "types" | "ir" => {
             let mut sources = SourceMap::new();
             let mut all_diags = DiagnosticBag::new();
             let mut inputs = Vec::new();
@@ -278,7 +309,43 @@ fn cmd_inspect(args: &[String]) -> ExitCode {
             let effects = check_effects(&resolved, &types);
             all_diags.extend(effects.diagnostics);
 
-            print!("{}", types.dump_summary());
+            if mode == "types" {
+                print!("{}", types.dump_summary());
+            } else {
+                let memory = analyze_memory(&resolved, &types);
+                all_diags.extend(memory.diagnostics);
+                let mut ir = lower_to_ir(&resolved, &types);
+                let pre_diags = validate_ir(&ir);
+                all_diags.extend(pre_diags);
+                if opt_mode && !all_diags.has_errors() {
+                    let stats = optimize_module(&mut ir);
+                    let post_diags = validate_ir(&ir);
+                    all_diags.extend(post_diags);
+                    eprintln!(
+                        "opt: folded={} cse={} cfg={} rm_blocks={} dce={} inlined={}",
+                        stats.constants_folded,
+                        stats.cse_eliminated,
+                        stats.cfg_simplified,
+                        stats.blocks_removed,
+                        stats.dead_removed,
+                        stats.calls_inlined
+                    );
+                }
+                let text = ir.emit_text();
+                if let Some(out_path) = emit_ir_path {
+                    if let Err(e) = fs::write(&out_path, &text) {
+                        eprintln!("error: failed to write '{}': {}", out_path, e);
+                        return ExitCode::from(1);
+                    }
+                    eprintln!("wrote deterministic IR to {}", out_path);
+                } else {
+                    print!("{}", text);
+                }
+                if liveness_mode {
+                    print!("{}", format_liveness(&ir));
+                }
+            }
+
             if !all_diags.is_empty() {
                 if json_mode {
                     eprintln!("{}", all_diags.render_all_json(&sources));
@@ -288,7 +355,6 @@ fn cmd_inspect(args: &[String]) -> ExitCode {
             }
             if all_diags.has_errors() { ExitCode::from(1) } else { ExitCode::SUCCESS }
         }
-        "ir" => not_yet_implemented("inspect ir", "Phase 3"),
         other => {
             eprintln!("error: unknown inspect mode '{}' (expected 'tokens', 'ast', 'types', or 'ir')", other);
             ExitCode::from(2)

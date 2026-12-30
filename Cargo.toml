@@ -8,6 +8,9 @@ members = [
     "compiler/resolver",
     "compiler/types",
     "compiler/effects",
+    "compiler/memory",
+    "compiler/ir",
+    "compiler/optimizer",
     "tools/cli",
 ]
 

@@ -16,3 +16,6 @@ cxw-parser = { path = "../../compiler/parser" }
 cxw-resolver = { path = "../../compiler/resolver" }
 cxw-types = { path = "../../compiler/types" }
 cxw-effects = { path = "../../compiler/effects" }
+cxw-memory = { path = "../../compiler/memory" }
+cxw-ir = { path = "../../compiler/ir" }
+cxw-optimizer = { path = "../../compiler/optimizer" }
