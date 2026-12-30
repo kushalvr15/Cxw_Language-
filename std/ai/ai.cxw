@@ -1,0 +1,21 @@
+unit std.ai
+
+pub op relu_i64(x: i64) -> i64
+    when x > 0
+        give x
+    give 0
+
+pub op dot2_i64(a0: i64, a1: i64, b0: i64, b1: i64) -> i64
+    give (a0 * b0) + (a1 * b1)
+
+pub op dot3_i64(a0: i64, a1: i64, a2: i64, b0: i64, b1: i64, b2: i64) -> i64
+    give (a0 * b0) + (a1 * b1) + (a2 * b2)
+
+pub op squared_err_i64(pred: i64, target: i64) -> i64
+    bind diff: i64 = pred - target
+    give diff * diff
+
+pub op l1_dist_i64(a: i64, b: i64) -> i64
+    when a >= b
+        give a - b
+    give b - a

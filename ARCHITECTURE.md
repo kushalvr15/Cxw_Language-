@@ -59,6 +59,10 @@ DiagnosticBag (Human & JSON rendering)
 - `tools/bindgen` (`cxw-bindgen`): allowlist-enforced (`cxw.toml [bindings]`, `E0903`) binding generator emitting verified `extern "c_abi"` / `lease shape` `.cxw` modules.
 - `tools/converter` (`cxw-converter`): automatic pipeline producing `converted/{source,modules,adapters,bindings,tests,metadata,compatibility_report.cxw}`, including real Level A C→CXW translation with automatic local `var` shadowing for mutated C parameters and differential parity verification against `gcc`.
 
-## Planned Stages (Phases 7–8)
-- **Phase 7**: GPU abstraction, `vram_pool` (6144 MB default budget), graphics/ECS, tensors & AI primitives.
+### Phase 7 — GPU, Graphics & AI Foundations (Implemented)
+- `runtime/gpu` (`cxw-gpu`): dynamic driver discovery (CUDA, Vulkan, ROCm, Metal, explicit `CpuFallback`), configurable `VramPool` (default **6144 MB** software budget with 256B alignment, best-fit reuse, coalescing, fragmentation telemetry, double-free & OOM checks), H2D/D2H buffer staging, dense `Tensor` / `matmul` / `relu`, cosine RAG vector search, reverse-mode autodiff `Tape` (SGD training verified), and deterministic `EcsWorld`.
+- `std/gpu`, `std/graphics`, `std/ai`: native `.cxw` modules compiled directly to standalone static ELF64 executables.
+- Physical GPU kernel execution remains honestly marked `BLOCKED` in this CPU-only VM.
+
+## Planned Stages (Phase 8)
 - **Phase 8**: Self-hosted CXW compiler bootstrap (`Stage-0 → Stage-1 → Stage-2`).

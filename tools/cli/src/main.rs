@@ -8,6 +8,7 @@ use cxw_converter::convert_library;
 use cxw_diagnostics::{DiagnosticBag, SourceMap};
 use cxw_effects::check_effects;
 use cxw_fmt::format_cxw;
+use cxw_gpu::{discover_devices, DEFAULT_VRAM_POOL_MB};
 use cxw_ir::{lower_to_ir, validate_ir};
 use cxw_linker::{link_artifact, BuildProfile, EmitKind, LinkConfig};
 use cxw_memory::analyze_memory;
@@ -21,7 +22,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::{Command, ExitCode};
 
-const CXW_VERSION: &str = "0.6.0-phase6";
+const CXW_VERSION: &str = "0.7.0-phase7";
 
 fn main() -> ExitCode {
     let args: Vec<String> = env::args().skip(1).collect();
@@ -922,6 +923,16 @@ fn cmd_doctor() -> ExitCode {
     println!("llvm-config        : {}", probe_tool("llvm-config", "--version"));
     println!("mingw-w64 cross    : {}", probe_tool("x86_64-w64-mingw32-gcc", "--version"));
     println!("nvidia-smi (GPU)   : {}", probe_tool("nvidia-smi", "--version"));
+    for dev in discover_devices() {
+        println!(
+            "compute device #{}  : {} [{} | physical_gpu={}]",
+            dev.id,
+            dev.name,
+            dev.backend.as_str(),
+            dev.is_physical_gpu
+        );
+    }
+    println!("vram_pool default  : {} MB (configurable software budget)", DEFAULT_VRAM_POOL_MB);
     println!("git                : {}", probe_tool("git", "--version"));
 
     let cwd = env::current_dir().unwrap_or_else(|_| Path::new(".").to_path_buf());

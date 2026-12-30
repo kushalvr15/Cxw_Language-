@@ -26,3 +26,4 @@ cxw-fmt = { path = "../../tools/formatter" }
 cxw-c-abi = { path = "../../interop/c_abi" }
 cxw-bindgen = { path = "../../tools/bindgen" }
 cxw-converter = { path = "../../tools/converter" }
+cxw-gpu = { path = "../../runtime/gpu" }

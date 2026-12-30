@@ -1,0 +1,19 @@
+unit examples.p7_app
+
+use std.gpu
+use std.graphics
+use std.ai
+use std.io
+
+op main() -> i32
+    io.write_line("=== CXW Phase 7 GPU, Graphics & AI Native App ===")
+    io.write_kv_i64("vram_pool_mb", gpu.DEFAULT_VRAM_POOL_MB)
+    io.write_kv_i64("grid(1000, 256)", gpu.grid_size(1000, 256))
+    io.write_kv_i64("align_vram(300)", gpu.align_vram(300))
+    io.write_bool(gpu.vram_fits(1024, 2048, gpu.DEFAULT_VRAM_POOL_MB))
+    io.write_kv_i64("pixel(5, 3, 1920)", graphics.pixel_index(5, 3, 1920))
+    io.write_bool(graphics.aabb_overlap_2d(0, 0, 10, 10, 5, 5, 10, 10))
+    io.write_kv_i64("relu(-7)", ai.relu_i64(-7))
+    io.write_kv_i64("dot3", ai.dot3_i64(1, 2, 3, 4, 5, 6))
+    io.write_kv_i64("squared_err(12, 9)", ai.squared_err_i64(12, 9))
+    give 0

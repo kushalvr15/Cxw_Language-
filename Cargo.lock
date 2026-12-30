@@ -44,6 +44,7 @@ dependencies = [
  "cxw-diagnostics",
  "cxw-effects",
  "cxw-fmt",
+ "cxw-gpu",
  "cxw-ir",
  "cxw-lexer",
  "cxw-linker",
@@ -92,6 +93,10 @@ dependencies = [
 
 [[package]]
 name = "cxw-fmt"
+version = "0.1.0"
+
+[[package]]
+name = "cxw-gpu"
 version = "0.1.0"
 
 [[package]]

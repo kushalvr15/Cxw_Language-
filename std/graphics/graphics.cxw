@@ -1,0 +1,17 @@
+unit std.graphics
+
+pub op pack_rgba(r: i64, g: i64, b: i64, a: i64) -> i64
+    bind rr: i64 = (r & 255) << 24
+    bind gg: i64 = (g & 255) << 16
+    bind bb: i64 = (b & 255) << 8
+    bind aa: i64 = a & 255
+    give rr | gg | bb | aa
+
+pub op aabb_overlap_2d(ax: i64, ay: i64, aw: i64, ah: i64, bx: i64, by: i64, bw: i64, bh: i64) -> bool
+    give ax < (bx + bw) and (ax + aw) > bx and ay < (by + bh) and (ay + ah) > by
+
+pub op pixel_index(x: i64, y: i64, width: i64) -> i64
+    give (y * width) + x
+
+pub op integrate_pos(pos: i64, vel: i64, steps: i64) -> i64
+    give pos + (vel * steps)
