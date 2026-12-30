@@ -402,28 +402,49 @@ impl X86Emitter {
         // Move incoming parameters (GPR or XMM) into their allocated locations.
         let arg_regs = self.arg_regs();
         let xmm_limit = if self.abi == CallingConv::Win64 { 4 } else { 8 };
-        let mut gp_idx = 0usize;
-        let mut fp_idx = 0usize;
-        for (i, (vid, _, ty)) in func.params.iter().enumerate() {
-            let loc = ra.value_loc[vid];
-            if ty.is_float() {
-                if fp_idx < xmm_limit {
-                    self.store_xmm(&format!("%xmm{}", fp_idx), loc);
-                    fp_idx += 1;
+        if self.abi == CallingConv::Win64 {
+            for (i, (vid, _, ty)) in func.params.iter().enumerate() {
+                let loc = ra.value_loc[vid];
+                if i < xmm_limit {
+                    if ty.is_float() {
+                        self.store_xmm(&format!("%xmm{}", i), loc);
+                    } else {
+                        self.store_val(arg_regs[i], loc);
+                    }
                 } else {
-                    let caller_off = 16 + ((i.saturating_sub(arg_regs.len())) as i64) * 8;
+                    // Caller stack: saved %rbp (8) + return addr (8) + shadow space (32) = 48.
+                    let caller_off = 48 + ((i - xmm_limit) as i64) * 8;
                     writeln!(self.out, "    mov {}(%rbp), %rax", caller_off).unwrap();
                     self.store_val("%rax", loc);
                 }
-            } else if gp_idx < arg_regs.len() {
-                self.store_val(arg_regs[gp_idx], loc);
-                gp_idx += 1;
-            } else {
-                let extra_idx = gp_idx - arg_regs.len();
-                let caller_off = 16 + (extra_idx as i64) * 8;
-                writeln!(self.out, "    mov {}(%rbp), %rax", caller_off).unwrap();
-                self.store_val("%rax", loc);
-                gp_idx += 1;
+            }
+        } else {
+            // SysV64: GPR (max 6) and XMM (max 8) register pools are independent;
+            // every spilled parameter (GPR or FP) shares contiguous 8B slots from 16(%rbp).
+            let mut gp_idx = 0usize;
+            let mut fp_idx = 0usize;
+            let mut stack_idx = 0usize;
+            for (vid, _, ty) in &func.params {
+                let loc = ra.value_loc[vid];
+                if ty.is_float() {
+                    if fp_idx < xmm_limit {
+                        self.store_xmm(&format!("%xmm{}", fp_idx), loc);
+                        fp_idx += 1;
+                    } else {
+                        let caller_off = 16 + (stack_idx as i64) * 8;
+                        writeln!(self.out, "    mov {}(%rbp), %rax", caller_off).unwrap();
+                        self.store_val("%rax", loc);
+                        stack_idx += 1;
+                    }
+                } else if gp_idx < arg_regs.len() {
+                    self.store_val(arg_regs[gp_idx], loc);
+                    gp_idx += 1;
+                } else {
+                    let caller_off = 16 + (stack_idx as i64) * 8;
+                    writeln!(self.out, "    mov {}(%rbp), %rax", caller_off).unwrap();
+                    self.store_val("%rax", loc);
+                    stack_idx += 1;
+                }
             }
         }
 
@@ -880,40 +901,75 @@ impl X86Emitter {
     fn emit_call_raw(&mut self, sym: &str, args: &[CallArg], _ret_float: bool) {
         let arg_regs = self.arg_regs();
         let xmm_limit = if self.abi == CallingConv::Win64 { 4 } else { 8 };
-        let mut gp_args: Vec<&CallArg> = Vec::new();
-        let mut fp_args: Vec<&CallArg> = Vec::new();
-        for arg in args {
-            match arg {
-                CallArg::Loc(_, true) => fp_args.push(arg),
-                _ => gp_args.push(arg),
+        let mut reg_gp: Vec<(usize, &CallArg)> = Vec::new();
+        let mut reg_fp: Vec<(usize, &CallArg)> = Vec::new();
+        let mut stack_args: Vec<&CallArg> = Vec::new();
+
+        if self.abi == CallingConv::Win64 {
+            for (i, arg) in args.iter().enumerate() {
+                if i < xmm_limit {
+                    match arg {
+                        CallArg::Loc(_, true) => reg_fp.push((i, arg)),
+                        _ => reg_gp.push((i, arg)),
+                    }
+                } else {
+                    stack_args.push(arg);
+                }
+            }
+        } else {
+            let mut gp_idx = 0usize;
+            let mut fp_idx = 0usize;
+            for arg in args {
+                match arg {
+                    CallArg::Loc(_, true) => {
+                        if fp_idx < xmm_limit {
+                            reg_fp.push((fp_idx, arg));
+                            fp_idx += 1;
+                        } else {
+                            stack_args.push(arg);
+                        }
+                    }
+                    _ => {
+                        if gp_idx < arg_regs.len() {
+                            reg_gp.push((gp_idx, arg));
+                            gp_idx += 1;
+                        } else {
+                            stack_args.push(arg);
+                        }
+                    }
+                }
             }
         }
-        let extra = gp_args.len().saturating_sub(arg_regs.len())
-            + fp_args.len().saturating_sub(xmm_limit);
+
+        let extra = stack_args.len();
+        let shadow = self.shadow_space();
         let pad = if extra % 2 == 1 { 8 } else { 0 };
         if pad > 0 {
             writeln!(self.out, "    sub ${}, %rsp", pad).unwrap();
         }
-        for arg in gp_args.iter().skip(arg_regs.len()).rev() {
+        for arg in stack_args.iter().rev() {
             match arg {
                 CallArg::Loc(loc, _) => writeln!(self.out, "    pushq {}", Self::loc_str(*loc)).unwrap(),
                 CallArg::Const(n) => writeln!(self.out, "    pushq ${}", n).unwrap(),
             }
         }
-        for (i, arg) in gp_args.iter().take(arg_regs.len()).enumerate() {
+        if shadow > 0 {
+            writeln!(self.out, "    sub ${}, %rsp", shadow).unwrap();
+        }
+        for (i, arg) in reg_gp {
             let reg = arg_regs[i];
             match arg {
                 CallArg::Loc(loc, _) => self.load_val(*loc, reg),
                 CallArg::Const(n) => writeln!(self.out, "    mov ${}, {}", n, reg).unwrap(),
             }
         }
-        for (i, arg) in fp_args.iter().take(xmm_limit).enumerate() {
+        for (i, arg) in reg_fp {
             if let CallArg::Loc(loc, _) = arg {
                 self.load_xmm(*loc, &format!("%xmm{}", i));
             }
         }
         writeln!(self.out, "    call {}", sym).unwrap();
-        let cleanup = extra * 8 + pad;
+        let cleanup = shadow + extra * 8 + pad;
         if cleanup > 0 {
             writeln!(self.out, "    add ${}, %rsp", cleanup).unwrap();
         }
@@ -1094,6 +1150,43 @@ mod tests {
         assert!(out.assembly.contains("addsd %xmm1, %xmm0"));
         assert!(out.assembly.contains("ucomisd %xmm1, %xmm0"));
         assert!(out.assembly.contains("setnp %cl"));
+    }
+
+    #[test]
+    fn sysv64_many_float_and_mixed_params_use_exact_stack_slots() {
+        let mut params = Vec::new();
+        for i in 0..10 {
+            params.push((ValueId(i), format!("f{}", i), IrType::F64));
+        }
+        let module = IrModule {
+            format_version: "0.1",
+            functions: vec![IrFunction {
+                name: "demo::sum10".into(),
+                is_gpu_kernel: false,
+                params,
+                ret_ty: IrType::F64,
+                effects: Vec::new(),
+                next_val: 12,
+                blocks: vec![BasicBlock {
+                    id: BlockId(0),
+                    label: "entry".into(),
+                    insts: vec![IrInst {
+                        dst: Some(ValueId(10)),
+                        ty: IrType::F64,
+                        op: IrOp::BinOp { op: IrBinOp::Add, lhs: ValueId(8), rhs: ValueId(9) },
+                        loc: None,
+                    }],
+                    terminator: Terminator::Ret(Some(ValueId(10))),
+                }],
+            }],
+        };
+        let out = emit_assembly(&module, TargetTriple::LinuxX86_64, false);
+        assert!(!out.diagnostics.has_errors());
+        assert!(out.assembly.contains("movsd %xmm7,"));
+        // 9th and 10th f64 params must be read at 16(%rbp) and 24(%rbp), NOT 32/40!
+        assert!(out.assembly.contains("mov 16(%rbp), %rax"));
+        assert!(out.assembly.contains("mov 24(%rbp), %rax"));
+        assert!(!out.assembly.contains("mov 32(%rbp), %rax"));
     }
 
     #[test]

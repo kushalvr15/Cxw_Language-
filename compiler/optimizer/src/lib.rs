@@ -28,8 +28,8 @@ pub struct LiveInterval {
 pub fn optimize_module(module: &mut IrModule) -> OptStats {
     let mut stats = OptStats::default();
 
-    // Pass 1: small pure leaf function inlining.
-    stats.calls_inlined += inline_small_leaf_functions(module, 12);
+    // Pass 1: small pure leaf function inlining (tuned for math/vector helpers).
+    stats.calls_inlined += inline_small_leaf_functions(module, 24);
 
     // Run intra-procedural passes to a clean fixed point (max 4 rounds).
     for _ in 0..4 {
@@ -105,11 +105,12 @@ pub fn format_liveness(module: &IrModule) -> String {
     out
 }
 
-/// Constant folding for integer and boolean expressions.
+/// Constant folding & safe algebraic identities for integer, boolean, and f64 expressions.
 pub fn constant_fold(func: &mut IrFunction) -> usize {
     let mut folded = 0usize;
     let mut int_consts: BTreeMap<ValueId, i128> = BTreeMap::new();
     let mut bool_consts: BTreeMap<ValueId, bool> = BTreeMap::new();
+    let mut float_consts: BTreeMap<ValueId, f64> = BTreeMap::new();
 
     for bb in &mut func.blocks {
         for inst in &mut bb.insts {
@@ -122,6 +123,21 @@ pub fn constant_fold(func: &mut IrFunction) -> usize {
                 IrOp::ConstBool(b) => {
                     if let Some(d) = inst.dst {
                         bool_consts.insert(d, *b);
+                    }
+                }
+                IrOp::ConstFloat(raw) => {
+                    if matches!(inst.ty, IrType::F64) {
+                        let cleaned = raw.replace('_', "");
+                        let num = cleaned.strip_suffix("f64").unwrap_or(&cleaned);
+                        if !num.ends_with("f32") {
+                            if let Ok(v) = num.parse::<f64>() {
+                                if v.is_finite() {
+                                    if let Some(d) = inst.dst {
+                                        float_consts.insert(d, v);
+                                    }
+                                }
+                            }
+                        }
                     }
                 }
                 IrOp::UnaryOp { op, src } => {
@@ -146,10 +162,21 @@ pub fn constant_fold(func: &mut IrFunction) -> usize {
                             }
                             folded += 1;
                         }
+                    } else if let Some(fv) = float_consts.get(src).copied() {
+                        if *op == IrUnaryOp::Neg && matches!(inst.ty, IrType::F64) {
+                            let res = -fv;
+                            inst.op = IrOp::ConstFloat(format!("{:?}", res));
+                            if let Some(d) = inst.dst {
+                                float_consts.insert(d, res);
+                            }
+                            folded += 1;
+                        }
                     }
                 }
                 IrOp::BinOp { op, lhs, rhs } => {
-                    if let (Some(a), Some(b)) = (int_consts.get(lhs).copied(), int_consts.get(rhs).copied()) {
+                    let lc = int_consts.get(lhs).copied();
+                    let rc = int_consts.get(rhs).copied();
+                    if let (Some(a), Some(b)) = (lc, rc) {
                         let folded_int = match op {
                             IrBinOp::Add => a.checked_add(b),
                             IrBinOp::Sub => a.checked_sub(b),
@@ -201,6 +228,53 @@ pub fn constant_fold(func: &mut IrFunction) -> usize {
                             if let Some(d) = inst.dst {
                                 bool_consts.insert(d, v);
                             }
+                            folded += 1;
+                        }
+                    } else if let (Some(fa), Some(fb)) = (float_consts.get(lhs).copied(), float_consts.get(rhs).copied()) {
+                        if matches!(inst.ty, IrType::F64) {
+                            let res = match op {
+                                IrBinOp::Add => Some(fa + fb),
+                                IrBinOp::Sub => Some(fa - fb),
+                                IrBinOp::Mul => Some(fa * fb),
+                                IrBinOp::Div if fb != 0.0 => Some(fa / fb),
+                                _ => None,
+                            };
+                            if let Some(v) = res {
+                                if v.is_finite() {
+                                    inst.op = IrOp::ConstFloat(format!("{:?}", v));
+                                    if let Some(d) = inst.dst {
+                                        float_consts.insert(d, v);
+                                    }
+                                    folded += 1;
+                                }
+                            }
+                        }
+                    } else {
+                        // Safe integer algebraic identities.
+                        let simplified = match (op, lc, rc) {
+                            (IrBinOp::Add, _, Some(0)) => Some(IrOp::Copy(*lhs)),
+                            (IrBinOp::Add, Some(0), _) => Some(IrOp::Copy(*rhs)),
+                            (IrBinOp::Sub, _, Some(0)) => Some(IrOp::Copy(*lhs)),
+                            (IrBinOp::Mul, _, Some(1)) => Some(IrOp::Copy(*lhs)),
+                            (IrBinOp::Mul, Some(1), _) => Some(IrOp::Copy(*rhs)),
+                            (IrBinOp::Mul, _, Some(0)) | (IrBinOp::Mul, Some(0), _) => {
+                                Some(IrOp::ConstInt(0))
+                            }
+                            (IrBinOp::Div, _, Some(1)) => Some(IrOp::Copy(*lhs)),
+                            (IrBinOp::BitOr, _, Some(0)) => Some(IrOp::Copy(*lhs)),
+                            (IrBinOp::BitOr, Some(0), _) => Some(IrOp::Copy(*rhs)),
+                            (IrBinOp::BitAnd, _, Some(0)) | (IrBinOp::BitAnd, Some(0), _) => {
+                                Some(IrOp::ConstInt(0))
+                            }
+                            _ => None,
+                        };
+                        if let Some(new_op) = simplified {
+                            if let IrOp::ConstInt(z) = new_op {
+                                if let Some(d) = inst.dst {
+                                    int_consts.insert(d, z);
+                                }
+                            }
+                            inst.op = new_op;
                             folded += 1;
                         }
                     }

@@ -1,0 +1,350 @@
+-- CXW 3D Game Engine — Real-World Physics, Phenomena & Rider IK (std.game3d.real_physics)
+-- Provides high-accuracy physics primitives beyond basic Euler/sphere checks:
+--   * 4th-order Runge-Kutta (RK4) spring/suspension integration
+--   * Real aerodynamics (altitude air density, quadratic drag, Magnus spin lift)
+--   * Tire & motorcycle dynamics (equilibrium lean angle, Pacejka lateral grip, brake heat/fade)
+--   * Real-world environmental phenomena (Archimedes buoyancy, Doppler audio shift, wet road friction)
+--   * Analytical 2-bone Inverse Kinematics & anti-penetration MTV solvers (zero rider-bike clipping!)
+unit std.game3d.real_physics
+
+use std.game3d.math3d
+
+pub op g_earth() -> f64
+    give 9.80665
+
+pub op rho_sea_level() -> f64
+    give 1.225
+
+-- Barometric air density vs altitude (kg/m^3, valid through troposphere 0..11,000m)
+pub op air_density_at_altitude(alt_m: f64) -> f64
+    bind h: f64 = math3d.clamp_f64(alt_m, 0.0, 11000.0)
+    bind base: f64 = 1.0 - (0.0000225577 * h)
+    -- (base)^4.25588 approximated accurately via exp(4.25588 * ln(base)) or Taylor series
+    bind x: f64 = base - 1.0
+    bind r: f64 = 1.0 + 4.25588 * x + 6.928 * x * x + 5.21 * x * x * x
+    give rho_sea_level() * math3d.clamp_f64(r, 0.28, 1.05)
+
+-- Quadratic aerodynamic drag force (Newtons): F = 0.5 * rho * Cd * A * v^2
+pub op aero_drag_force(speed_mps: f64, area_m2: f64, cd: f64, rho: f64) -> f64
+    give 0.5 * rho * cd * area_m2 * speed_mps * math3d.abs_f64(speed_mps)
+
+-- Magnus lift force on a spinning cylinder/ball (perpendicular to airflow & spin axis)
+pub op magnus_lift_force(spin_rad_s: f64, speed_mps: f64, radius_m: f64, rho: f64) -> f64
+    bind area: f64 = math3d.pi() * radius_m * radius_m
+    bind cl: f64 = math3d.clamp_f64(radius_m * math3d.abs_f64(spin_rad_s) / (math3d.abs_f64(speed_mps) + 0.1), 0.0, 1.2)
+    give 0.5 * rho * cl * area * speed_mps * speed_mps * math3d.sign_f64(spin_rad_s)
+
+-- Rolling resistance + gravity slope force (Newtons)
+pub op rolling_resistance_force(mass_kg: f64, crr: f64, slope_rad: f64) -> f64
+    bind normal: f64 = mass_kg * g_earth() * math3d.cos_f64(slope_rad)
+    bind grade: f64 = mass_kg * g_earth() * math3d.sin_f64(slope_rad)
+    give crr * normal + grade
+
+-- Archimedes buoyancy force (Newtons, upward positive)
+pub op buoyancy_force(displaced_vol_m3: f64, fluid_density_kgm3: f64) -> f64
+    when displaced_vol_m3 <= 0.0
+        give 0.0
+    give fluid_density_kgm3 * displaced_vol_m3 * g_earth()
+
+-- Acoustic Doppler observed frequency (Hz) for engine exhaust / sirens / passing traffic
+pub op doppler_observed_freq(src_freq_hz: f64, v_sound: f64, v_observer_toward: f64, v_source_toward: f64) -> f64
+    bind denom: f64 = math3d.max_f64(v_sound - v_source_toward, 1.0)
+    give src_freq_hz * ((v_sound + v_observer_toward) / denom)
+
+-- Road surface friction coefficient from wetness (0 = dry asphalt, 1 = standing water/hydroplane)
+pub op road_friction_coeff(wetness: f64) -> f64
+    bind w: f64 = math3d.saturate(wetness)
+    when w < 0.5
+        give math3d.lerp(0.95, 0.52, w * 2.0)
+    give math3d.lerp(0.52, 0.22, (w - 0.5) * 2.0)
+
+-- Brake disc thermal step (Celsius): heating from braking power minus convective cooling from airflow
+pub op brake_temp_step(temp_c: f64, brake_power_w: f64, speed_mps: f64, dt: f64) -> f64
+    bind heat_cap: f64 = 1850.0
+    bind h_conv: f64 = 14.0 + math3d.abs_f64(speed_mps) * 4.2
+    bind ambient_c: f64 = 28.0
+    bind cooling_w: f64 = h_conv * (temp_c - ambient_c)
+    bind next_t: f64 = temp_c + ((brake_power_w - cooling_w) / heat_cap) * dt
+    give math3d.clamp_f64(next_t, ambient_c, 950.0)
+
+-- Brake fade efficiency factor (1.0 optimal, drops smoothly past 450C)
+pub op brake_fade_factor(temp_c: f64) -> f64
+    when temp_c <= 420.0
+        give 1.0
+    give math3d.lerp(1.0, 0.42, math3d.smoothstep(420.0, 820.0, temp_c))
+
+-- Real motorcycle steady-state equilibrium lean angle: theta = atan(v^2 / (g * R))
+pub op gyro_lean_angle_rad(speed_mps: f64, turn_radius_m: f64) -> f64
+    when math3d.abs_f64(turn_radius_m) < 0.25
+        give 0.0
+    bind ratio: f64 = (speed_mps * speed_mps) / (g_earth() * turn_radius_m)
+    give math3d.clamp_f64(math3d.atan2_f64(ratio, 1.0), -0.92, 0.92)
+
+-- Simplified Pacejka Magic Formula tire lateral grip (peaks cleanly and transitions into skid)
+pub op pacejka_lateral_force(slip_rad: f64, normal_load_n: f64, mu: f64) -> f64
+    bind peak: f64 = mu * math3d.max_f64(normal_load_n, 0.0)
+    bind b: f64 = 9.5
+    bind c: f64 = 1.45
+    bind d_in: f64 = b * slip_rad
+    -- atan(x) approx via atan2(x, 1)
+    bind ang: f64 = c * math3d.atan2_f64(d_in, 1.0)
+    give peak * math3d.sin_f64(ang)
+
+-- 4th-order Runge-Kutta (RK4) integrator for a damped spring-mass oscillator.
+-- state_xv (f64[2]): [0] position x, [1] velocity v
+pub op rk4_step_1d_spring(state_xv: i64, k: f64, c: f64, mass: f64, ext_force: f64, dt: f64) -> ()
+    bind x0: f64 = rt_load_f64(state_xv, 0)
+    bind v0: f64 = rt_load_f64(state_xv, 1)
+    bind inv_m: f64 = 1.0 / math3d.max_f64(mass, 0.0001)
+
+    bind k1x: f64 = v0
+    bind k1v: f64 = (ext_force - k * x0 - c * v0) * inv_m
+
+    bind x2: f64 = x0 + 0.5 * dt * k1x
+    bind v2: f64 = v0 + 0.5 * dt * k1v
+    bind k2x: f64 = v2
+    bind k2v: f64 = (ext_force - k * x2 - c * v2) * inv_m
+
+    bind x3: f64 = x0 + 0.5 * dt * k2x
+    bind v3: f64 = v0 + 0.5 * dt * k2v
+    bind k3x: f64 = v3
+    bind k3v: f64 = (ext_force - k * x3 - c * v3) * inv_m
+
+    bind x4: f64 = x0 + dt * k3x
+    bind v4: f64 = v0 + dt * k3v
+    bind k4x: f64 = v4
+    bind k4v: f64 = (ext_force - k * x4 - c * v4) * inv_m
+
+    bind xn: f64 = x0 + (dt / 6.0) * (k1x + 2.0 * k2x + 2.0 * k3x + k4x)
+    bind vn: f64 = v0 + (dt / 6.0) * (k1v + 2.0 * k2v + 2.0 * k3v + k4v)
+    rt_store_f64(state_xv, 0, xn)
+    rt_store_f64(state_xv, 1, vn)
+
+-- ── Anti-Penetration Collision & MTV Separation Solvers ────────────────────────
+
+-- Computes closest point on segment (ax..bx) to sphere center c, and outputs
+-- the Minimum Translation Vector (out_mtv) to push sphere c cleanly OUTSIDE capsule.
+-- Returns penetration depth (> 0 means overlapping/clipping).
+pub op capsule_vs_sphere_mtv(cap_a: i64, cap_b: i64, cap_r: f64, sph_c: i64, sph_r: f64, out_mtv: i64) -> f64
+    bind ax: f64 = rt_load_f64(cap_a, 0)
+    bind ay: f64 = rt_load_f64(cap_a, 1)
+    bind az: f64 = rt_load_f64(cap_a, 2)
+    bind abx: f64 = rt_load_f64(cap_b, 0) - ax
+    bind aby: f64 = rt_load_f64(cap_b, 1) - ay
+    bind abz: f64 = rt_load_f64(cap_b, 2) - az
+    bind cx: f64 = rt_load_f64(sph_c, 0)
+    bind cy: f64 = rt_load_f64(sph_c, 1)
+    bind cz: f64 = rt_load_f64(sph_c, 2)
+    bind ab2: f64 = abx * abx + aby * aby + abz * abz
+    var t: f64 = 0.0
+    when ab2 > 0.000001
+        t = math3d.saturate(((cx - ax) * abx + (cy - ay) * aby + (cz - az) * abz) / ab2)
+    bind dx: f64 = cx - (ax + abx * t)
+    bind dy: f64 = cy - (ay + aby * t)
+    bind dz: f64 = cz - (az + abz * t)
+    bind dist: f64 = math3d.v3_len(dx, dy, dz)
+    bind min_d: f64 = cap_r + sph_r
+    bind pen: f64 = min_d - dist
+    when pen <= 0.0
+        rt_store_f64(out_mtv, 0, 0.0)
+        rt_store_f64(out_mtv, 1, 0.0)
+        rt_store_f64(out_mtv, 2, 0.0)
+        give 0.0
+    when dist > 0.00001
+        bind sc: f64 = pen / dist
+        rt_store_f64(out_mtv, 0, dx * sc)
+        rt_store_f64(out_mtv, 1, dy * sc)
+        rt_store_f64(out_mtv, 2, dz * sc)
+    else
+        rt_store_f64(out_mtv, 0, 0.0)
+        rt_store_f64(out_mtv, 1, pen)
+        rt_store_f64(out_mtv, 2, 0.0)
+    give pen
+
+-- Pushes a sphere/joint point cleanly OUTSIDE an AABB (e.g. fuel tank, engine, seat, wall).
+-- Returns true if penetration was detected and corrected.
+pub op push_point_outside_aabb(pt: i64, r: f64, bmin: i64, bmax: i64) -> bool
+    var px: f64 = rt_load_f64(pt, 0)
+    var py: f64 = rt_load_f64(pt, 1)
+    var pz: f64 = rt_load_f64(pt, 2)
+    bind minx: f64 = rt_load_f64(bmin, 0) - r
+    bind miny: f64 = rt_load_f64(bmin, 1) - r
+    bind minz: f64 = rt_load_f64(bmin, 2) - r
+    bind maxx: f64 = rt_load_f64(bmax, 0) + r
+    bind maxy: f64 = rt_load_f64(bmax, 1) + r
+    bind maxz: f64 = rt_load_f64(bmax, 2) + r
+    when px <= minx or px >= maxx
+        give false
+    when py <= miny or py >= maxy
+        give false
+    when pz <= minz or pz >= maxz
+        give false
+    -- Inside expanded AABB: push out along nearest face!
+    bind d_xl: f64 = px - minx
+    bind d_xr: f64 = maxx - px
+    bind d_yb: f64 = py - miny
+    bind d_yt: f64 = maxy - py
+    bind d_zb: f64 = pz - minz
+    bind d_zf: f64 = maxz - pz
+    var best: f64 = d_xl
+    var axis: i64 = 0
+    when d_xr < best
+        best = d_xr
+        axis = 1
+    when d_yb < best
+        best = d_yb
+        axis = 2
+    when d_yt < best
+        best = d_yt
+        axis = 3
+    when d_zb < best
+        best = d_zb
+        axis = 4
+    when d_zf < best
+        axis = 5
+    when axis == 0
+        px = minx
+    else when axis == 1
+        px = maxx
+    else when axis == 2
+        py = miny
+    else when axis == 3
+        py = maxy
+    else when axis == 4
+        pz = minz
+    else
+        pz = maxz
+    rt_store_f64(pt, 0, px)
+    rt_store_f64(pt, 1, py)
+    rt_store_f64(pt, 2, pz)
+    give true
+
+-- ── Exact Analytical 2-Bone Inverse Kinematics (Legs -> Pegs, Arms -> Grips) ───
+
+-- Solves exact joint position `out_mid` (elbow/knee) using law of cosines.
+-- root, target, pole, out_mid are Vec3 (f64[3]) handles.
+pub op solve_two_bone_ik(root: i64, target: i64, pole: i64, len1: f64, len2: f64, out_mid: i64) -> ()
+    bind rx: f64 = rt_load_f64(root, 0)
+    bind ry: f64 = rt_load_f64(root, 1)
+    bind rz: f64 = rt_load_f64(root, 2)
+    bind tx: f64 = rt_load_f64(target, 0) - rx
+    bind ty: f64 = rt_load_f64(target, 1) - ry
+    bind tz: f64 = rt_load_f64(target, 2) - rz
+    bind raw_d: f64 = math3d.v3_len(tx, ty, tz)
+    bind min_d: f64 = math3d.abs_f64(len1 - len2) + 0.005
+    bind max_d: f64 = (len1 + len2) - 0.005
+    bind d: f64 = math3d.clamp_f64(raw_d, min_d, max_d)
+    var ux: f64 = 0.0
+    var uy: f64 = -1.0
+    var uz: f64 = 0.0
+    when raw_d > 0.0001
+        ux = tx / raw_d
+        uy = ty / raw_d
+        uz = tz / raw_d
+    -- Law of cosines: distance along root->target axis and perpendicular bend height
+    bind a: f64 = (len1 * len1 - len2 * len2 + d * d) / (2.0 * d)
+    bind h_sq: f64 = math3d.max_f64(0.0, len1 * len1 - a * a)
+    bind h: f64 = math3d.sqrt_f64(h_sq)
+    -- Orthonormalize pole vector against u
+    bind px: f64 = rt_load_f64(pole, 0) - rx
+    bind py: f64 = rt_load_f64(pole, 1) - ry
+    bind pz: f64 = rt_load_f64(pole, 2) - rz
+    bind dot_pu: f64 = px * ux + py * uy + pz * uz
+    var bx: f64 = px - ux * dot_pu
+    var by: f64 = py - uy * dot_pu
+    var bz: f64 = pz - uz * dot_pu
+    bind bl: f64 = math3d.v3_len(bx, by, bz)
+    when bl > 0.0001
+        bx = bx / bl
+        by = by / bl
+        bz = bz / bl
+    else
+        bx = 1.0
+        by = 0.0
+        bz = 0.0
+    rt_store_f64(out_mid, 0, rx + ux * a + bx * h)
+    rt_store_f64(out_mid, 1, ry + uy * a + by * h)
+    rt_store_f64(out_mid, 2, rz + uz * a + bz * h)
+
+-- Solves non-clipping anatomical rider pose attached directly to a motorcycle frame.
+-- out_pose (f64[39] = 13 Vec3 joints):
+--   0:pelvis  1:spine_mid  2:chest/shoulder_ctr  3:head
+--   4:shl_r   5:elbow_r    6:hand_r (grip)
+--   7:hip_r   8:knee_r     9:foot_r (footpeg)
+--  10:knee_l 11:elbow_l   12:tank_clearance_ok (x=min clearance > 0)
+pub op solve_rider_sport_pose(saddle_y: f64, saddle_z: f64, tank_half_w: f64, grip_x: f64, grip_y: f64, grip_z: f64, peg_x: f64, peg_y: f64, peg_z: f64, out_pose: i64) -> ()
+    -- Pelvis sits strictly ON TOP of saddle surface (+0.095m half-thickness)
+    bind pelvis_y: f64 = saddle_y + 0.095
+    bind pelvis_z: f64 = saddle_z
+    rt_store_f64(out_pose, 0, 0.0)
+    rt_store_f64(out_pose, 1, pelvis_y)
+    rt_store_f64(out_pose, 2, pelvis_z)
+
+    -- Natural athletic sportbike tuck spine (+Z forward)
+    bind spine_y: f64 = pelvis_y + 0.24
+    bind spine_z: f64 = pelvis_z + 0.14
+    rt_store_f64(out_pose, 3, 0.0)
+    rt_store_f64(out_pose, 4, spine_y)
+    rt_store_f64(out_pose, 5, spine_z)
+
+    bind chest_y: f64 = pelvis_y + 0.45
+    bind chest_z: f64 = pelvis_z + 0.31
+    rt_store_f64(out_pose, 6, 0.0)
+    rt_store_f64(out_pose, 7, chest_y)
+    rt_store_f64(out_pose, 8, chest_z)
+
+    -- Head tilts forward clearing chin guard over tank
+    rt_store_f64(out_pose, 9, 0.0)
+    rt_store_f64(out_pose, 10, chest_y + 0.23)
+    rt_store_f64(out_pose, 11, chest_z + 0.09)
+
+    -- Right shoulder, hip, hand grip & footpeg
+    bind shl_r: i64 = out_pose + 12 * 8
+    bind elb_r: i64 = out_pose + 15 * 8
+    bind hnd_r: i64 = out_pose + 18 * 8
+    bind hip_r: i64 = out_pose + 21 * 8
+    bind kne_r: i64 = out_pose + 24 * 8
+    bind ft_r: i64 = out_pose + 27 * 8
+    bind kne_l: i64 = out_pose + 30 * 8
+    bind elb_l: i64 = out_pose + 33 * 8
+
+    rt_store_f64(shl_r, 0, 0.205)
+    rt_store_f64(shl_r, 1, chest_y - 0.02)
+    rt_store_f64(shl_r, 2, chest_z)
+    rt_store_f64(hnd_r, 0, grip_x)
+    rt_store_f64(hnd_r, 1, grip_y)
+    rt_store_f64(hnd_r, 2, grip_z)
+    -- Hip starts comfortably wider than saddle edge so thighs hug OUTSIDE the tank!
+    rt_store_f64(hip_r, 0, math3d.max_f64(0.145, tank_half_w * 0.85))
+    rt_store_f64(hip_r, 1, pelvis_y + 0.01)
+    rt_store_f64(hip_r, 2, pelvis_z + 0.02)
+    rt_store_f64(ft_r, 0, peg_x)
+    rt_store_f64(ft_r, 1, peg_y)
+    rt_store_f64(ft_r, 2, peg_z)
+
+    -- Pole vectors (elbow bends outward/down; knee bends outward/forward clearing tank)
+    bind pole_arm: i64 = math3d.vec3_new(0.55, chest_y - 0.25, chest_z + 0.12)
+    bind pole_leg: i64 = math3d.vec3_new(tank_half_w + 0.28, pelvis_y - 0.04, pelvis_z + 0.55)
+    solve_two_bone_ik(shl_r, hnd_r, pole_arm, 0.29, 0.27, elb_r)
+    solve_two_bone_ik(hip_r, ft_r, pole_leg, 0.43, 0.41, kne_r)
+
+    -- Enforce hard tank-surface clearance on knee joint (ZERO penetration into fuel tank!)
+    bind min_knee_x: f64 = tank_half_w + 0.068
+    when rt_load_f64(kne_r, 0) < min_knee_x
+        rt_store_f64(kne_r, 0, min_knee_x)
+
+    -- Mirror left knee and elbow cleanly across x = 0 plane
+    rt_store_f64(kne_l, 0, -rt_load_f64(kne_r, 0))
+    rt_store_f64(kne_l, 1, rt_load_f64(kne_r, 1))
+    rt_store_f64(kne_l, 2, rt_load_f64(kne_r, 2))
+    rt_store_f64(elb_l, 0, -rt_load_f64(elb_r, 0))
+    rt_store_f64(elb_l, 1, rt_load_f64(elb_r, 1))
+    rt_store_f64(elb_l, 2, rt_load_f64(elb_r, 2))
+
+    -- Record actual verified knee-to-tank clearance gap (positive = zero clipping!)
+    rt_store_f64(out_pose, 36, rt_load_f64(kne_r, 0) - tank_half_w)
+    rt_store_f64(out_pose, 37, pelvis_y - saddle_y)
+    rt_store_f64(out_pose, 38, 1.0)
+
+    math3d.vec3_free(pole_arm)
+    math3d.vec3_free(pole_leg)

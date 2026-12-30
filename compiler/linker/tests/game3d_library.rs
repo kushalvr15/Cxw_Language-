@@ -58,6 +58,7 @@ fn load_game3d_files() -> Vec<(String, String)> {
         "std/game3d/postfx.cxw",
         "std/game3d/raytracer.cxw",
         "std/game3d/shader_gen.cxw",
+        "std/game3d/real_physics.cxw",
     ];
     rels.iter()
         .map(|r| {
@@ -165,6 +166,7 @@ use std.game3d.ssao
 use std.game3d.postfx
 use std.game3d.raytracer
 use std.game3d.shader_gen
+use std.game3d.real_physics
 
 op main() -> i32
     var fails: i32 = 0
@@ -430,11 +432,59 @@ op main() -> i32
         println_text("FAIL ibl_ssao_postfx_ray_shader")
         fails += 1
 
+    -- 17. Real-world physics phenomena, RK4, anti-penetration MTV, 2-bone IK & 9-f64 ABI call
+    bind rho_0: f64 = real_physics.air_density_at_altitude(0.0)
+    bind rho_hi: f64 = real_physics.air_density_at_altitude(5000.0)
+    bind drag: f64 = real_physics.aero_drag_force(30.0, 0.55, 0.65, rho_0)
+    bind dop_hi: f64 = real_physics.doppler_observed_freq(440.0, 343.0, 0.0, 30.0)
+    bind mu_dry: f64 = real_physics.road_friction_coeff(0.0)
+    bind mu_wet: f64 = real_physics.road_friction_coeff(1.0)
+    bind hot_t: f64 = real_physics.brake_temp_step(450.0, 85000.0, 15.0, 1.0)
+    bind fade: f64 = real_physics.brake_fade_factor(700.0)
+    bind lean_45: f64 = real_physics.gyro_lean_angle_rad(math3d.sqrt_f64(9.80665 * 20.0), 20.0)
+    bind lat_pk: f64 = real_physics.pacejka_lateral_force(0.12, 2000.0, 0.95)
+    bind sp_xv: i64 = math3d.fbuf_new(2)
+    rt_store_f64(sp_xv, 0, 1.0)
+    rt_store_f64(sp_xv, 1, 0.0)
+    var rki: i64 = 0
+    loop while rki < 40
+        real_physics.rk4_step_1d_spring(sp_xv, 20.0, 1.5, 2.0, 0.0, 0.025)
+        rki += 1
+    bind rk_x: f64 = rt_load_f64(sp_xv, 0)
+    math3d.fbuf_free(sp_xv)
+    bind cap_a: i64 = math3d.vec3_new(0.0, 0.0, 0.0)
+    bind cap_b: i64 = math3d.vec3_new(0.0, 1.0, 0.0)
+    bind sph_c: i64 = math3d.vec3_new(0.15, 0.5, 0.0)
+    bind mtv_o: i64 = math3d.vec3_zero()
+    bind pen_d: f64 = real_physics.capsule_vs_sphere_mtv(cap_a, cap_b, 0.15, sph_c, 0.15, mtv_o)
+    bind mtv_x: f64 = rt_load_f64(mtv_o, 0)
+    math3d.vec3_free(cap_a)
+    math3d.vec3_free(cap_b)
+    math3d.vec3_free(sph_c)
+    math3d.vec3_free(mtv_o)
+    bind b_pt: i64 = math3d.vec3_new(0.05, 0.88, 0.16)
+    bind b_min: i64 = math3d.vec3_new(-0.17, 0.72, -0.10)
+    bind b_max: i64 = math3d.vec3_new(0.17, 1.02, 0.44)
+    bind pushed: bool = real_physics.push_point_outside_aabb(b_pt, 0.05, b_min, b_max)
+    bind pushed_ok: bool = pushed and (rt_load_f64(b_pt, 0) >= 0.219 or rt_load_f64(b_pt, 1) >= 1.069)
+    math3d.vec3_free(b_pt)
+    math3d.vec3_free(b_min)
+    math3d.vec3_free(b_max)
+    -- Live 9-f64 ABI call verifying fixed SysV64 stack parameter passing!
+    bind pose: i64 = math3d.fbuf_new(39)
+    real_physics.solve_rider_sport_pose(0.79, -0.22, 0.17, 0.34, 0.99, 0.43, 0.20, 0.36, -0.14, pose)
+    bind pelvis_gap: f64 = rt_load_f64(pose, 37)
+    bind knee_clear: f64 = rt_load_f64(pose, 36)
+    math3d.fbuf_free(pose)
+    when rho_hi >= rho_0 or drag <= 100.0 or dop_hi <= 440.0 or mu_wet >= mu_dry or hot_t <= 450.0 or fade >= 1.0 or math3d.abs_f64(lean_45 - 0.7854) > 0.03 or lat_pk <= 500.0 or math3d.abs_f64(rk_x) >= 1.0 or math3d.abs_f64(pen_d - 0.15) > 0.01 or mtv_x <= 0.10 or !pushed_ok or pelvis_gap < 0.08 or knee_clear < 0.05
+        println_text("FAIL real_physics_ik")
+        fails += 1
+
     when fails == 0
-        println_text("ALL_16_GAME3D_CHECKS_PASS")
+        println_text("ALL_17_GAME3D_CHECKS_PASS")
     give fails
 "#;
     let (ec, stdout) = compile_and_run_game3d("game3d_verify", "tests/game3d_verify.cxw", driver);
     assert_eq!(ec, 0, "game3d_verify failed with exit {}:\n{}", ec, stdout);
-    assert!(stdout.contains("ALL_16_GAME3D_CHECKS_PASS"), "stdout:\n{}", stdout);
+    assert!(stdout.contains("ALL_17_GAME3D_CHECKS_PASS"), "stdout:\n{}", stdout);
 }
