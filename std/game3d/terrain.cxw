@@ -1,0 +1,62 @@
+-- CXW 3D Game Engine — Heightmap Terrain & Slope Splatting (std.game3d.terrain)
+-- Rolling meadows, carved dirt/stone trails, sculpted cliff plateaus,
+-- analytic surface normals via finite differences, and Unity/Unreal-style
+-- multi-layer terrain splatting weights (grass / dirt / cliff rock).
+unit std.game3d.terrain
+
+use std.game3d.math3d
+use std.game3d.texture
+
+-- Evaluates procedural open-world terrain height at (wx, wz) in meters.
+-- Features a gently rolling valley floor centered around a flat trail (x ~ 0)
+-- with lush grassy hills rising smoothly on both sides and cliff ridges far back.
+pub op terrain_height(wx: f64, wz: f64, seed: i64) -> f64
+    bind path_dist: f64 = math3d.abs_f64(wx - math3d.sin_f64(wz * 0.045) * 2.2)
+    bind valley_mask: f64 = math3d.smoothstep(2.4, 18.0, path_dist)
+    bind roll: f64 = (texture.fbm_2d(wx * 0.042, wz * 0.042, 3, seed) - 0.35) * 6.5
+    bind detail: f64 = (texture.value_noise(wx * 0.16, wz * 0.16, seed + 19) - 0.5) * 0.55
+    -- Dramatic background ridge beyond z = -42m
+    bind ridge_t: f64 = math3d.smoothstep(-32.0, -78.0, wz)
+    bind ridge_h: f64 = ridge_t * (10.0 + texture.fbm_2d(wx * 0.055, wz * 0.055, 3, seed + 71) * 14.0)
+    give math3d.max_f64(0.0, valley_mask * (roll + 1.4) + detail * valley_mask + ridge_h)
+
+-- Returns distance to the winding dirt/stone trail center at world Z
+pub op terrain_path_dist(wx: f64, wz: f64) -> f64
+    give math3d.abs_f64(wx - math3d.sin_f64(wz * 0.045) * 2.2)
+
+-- Computes analytic terrain surface normal via central finite differences into out_n (vec3).
+pub op terrain_normal_into(wx: f64, wz: f64, seed: i64, out_n: i64) -> ()
+    bind h_step: f64 = 0.35
+    bind hl: f64 = terrain_height(wx - h_step, wz, seed)
+    bind hr: f64 = terrain_height(wx + h_step, wz, seed)
+    bind hd: f64 = terrain_height(wx, wz - h_step, seed)
+    bind hu: f64 = terrain_height(wx, wz + h_step, seed)
+    bind nx: f64 = hl - hr
+    bind ny: f64 = 2.0 * h_step
+    bind nz: f64 = hd - hu
+    bind l: f64 = math3d.v3_len(nx, ny, nz)
+    when l > math3d.eps()
+        rt_store_f64(out_n, 0, nx / l)
+        rt_store_f64(out_n, 1, ny / l)
+        rt_store_f64(out_n, 2, nz / l)
+    else
+        rt_store_f64(out_n, 0, 0.0)
+        rt_store_f64(out_n, 1, 1.0)
+        rt_store_f64(out_n, 2, 0.0)
+
+-- Computes normalized terrain splatting weights in out_w (vec3):
+--   [0] = grass weight   [1] = dirt/cobble path weight   [2] = cliff rock weight
+pub op terrain_splat_weights(wx: f64, wz: f64, normal_y: f64, path_half_width: f64, out_w: i64) -> ()
+    bind pd: f64 = terrain_path_dist(wx, wz)
+    bind w_path: f64 = 1.0 - math3d.smoothstep(path_half_width * 0.65, path_half_width * 1.15, pd)
+    bind w_rock: f64 = math3d.smoothstep(0.84, 0.62, normal_y)
+    var w_grass: f64 = math3d.max_f64(0.0, 1.0 - w_path - w_rock)
+    bind sum: f64 = w_grass + w_path + w_rock
+    when sum > math3d.eps()
+        rt_store_f64(out_w, 0, w_grass / sum)
+        rt_store_f64(out_w, 1, w_path / sum)
+        rt_store_f64(out_w, 2, w_rock / sum)
+    else
+        rt_store_f64(out_w, 0, 1.0)
+        rt_store_f64(out_w, 1, 0.0)
+        rt_store_f64(out_w, 2, 0.0)

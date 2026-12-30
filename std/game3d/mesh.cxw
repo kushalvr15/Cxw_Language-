@@ -372,6 +372,102 @@ pub op mesh_add_wheel_torus(m: i64, cx: f64, cy: f64, cz: f64, major_r: f64, min
             j += 1
         i += 1
 
+-- Tapered oriented tube connecting arbitrary 3D points A -> B (limbs, branches, forks, exhausts)
+pub op mesh_add_tube(m: i64, ax: f64, ay: f64, az: f64, bx: f64, by: f64, bz: f64, r1: f64, r2: f64, segs: i64) -> ()
+    bind dx: f64 = bx - ax
+    bind dy: f64 = by - ay
+    bind dz: f64 = bz - az
+    bind len: f64 = math3d.v3_len(dx, dy, dz)
+    when len < 0.0001
+        give
+    bind fx: f64 = dx / len
+    bind fy: f64 = dy / len
+    bind fz: f64 = dz / len
+    var upx: f64 = 0.0
+    var upy: f64 = 1.0
+    var upz: f64 = 0.0
+    when math3d.abs_f64(fy) > 0.92
+        upx = 1.0
+        upy = 0.0
+    var rx: f64 = fy * upz - fz * upy
+    var ry: f64 = fz * upx - fx * upz
+    var rz: f64 = fx * upy - fy * upx
+    bind rl: f64 = math3d.v3_len(rx, ry, rz)
+    when rl < 0.0001
+        give
+    rx = rx / rl
+    ry = ry / rl
+    rz = rz / rl
+    bind ux: f64 = ry * fz - rz * fy
+    bind uy: f64 = rz * fx - rx * fz
+    bind uz: f64 = rx * fy - ry * fx
+    bind base_v: i64 = rt_load_i64(m, 0)
+    var s: i64 = 0
+    loop while s <= segs
+        bind t: f64 = (s as f64) / (segs as f64)
+        bind ang: f64 = t * math3d.tau()
+        bind ca: f64 = math3d.cos_f64(ang)
+        bind sa: f64 = math3d.sin_f64(ang)
+        bind nx: f64 = rx * ca + ux * sa
+        bind ny: f64 = ry * ca + uy * sa
+        bind nz: f64 = rz * ca + uz * sa
+        bind v0: i64 = mesh_push_vert(m, ax + nx * r1, ay + ny * r1, az + nz * r1, t, 0.0)
+        mesh_set_vert_normal(m, v0, nx, ny, nz)
+        bind v1: i64 = mesh_push_vert(m, bx + nx * r2, by + ny * r2, bz + nz * r2, t, 1.0)
+        mesh_set_vert_normal(m, v1, nx, ny, nz)
+        s += 1
+    s = 0
+    loop while s < segs
+        bind i0: i64 = base_v + s * 2
+        mesh_push_quad(m, i0, i0 + 2, i0 + 3, i0 + 1)
+        s += 1
+
+-- Sculpted stratified rock/cliff monolith displaced deterministically for stylized RPG vistas
+pub op mesh_add_rock_cliff(m: i64, cx: f64, cy: f64, cz: f64, sx: f64, sy: f64, sz: f64, seed: i64) -> ()
+    bind base_v: i64 = rt_load_i64(m, 0)
+    bind segs: i64 = 10
+    bind rings: i64 = 6
+    var r: i64 = 0
+    loop while r <= rings
+        bind v: f64 = (r as f64) / (rings as f64)
+        bind phi: f64 = v * math3d.pi()
+        bind sp: f64 = math3d.sin_f64(phi)
+        bind cp: f64 = math3d.cos_f64(phi)
+        var s: i64 = 0
+        loop while s <= segs
+            bind u: f64 = (s as f64) / (segs as f64)
+            bind theta: f64 = u * math3d.tau()
+            -- Deterministic faceted cliff strata noise
+            bind strata: f64 = math3d.sin_f64(v * 14.0 + (seed as f64)) * 0.08
+            bind jag: f64 = math3d.cos_f64(theta * 3.0 + (seed as f64) * 1.7) * 0.14
+            var ny_shaped: f64 = cp
+            when ny_shaped > 0.65
+                ny_shaped = 0.65 + (ny_shaped - 0.65) * 0.25
+            bind rad_mod: f64 = 0.90 + strata + jag * sp
+            bind px: f64 = cx + sp * math3d.cos_f64(theta) * sx * rad_mod
+            bind py: f64 = cy + ny_shaped * sy
+            bind pz: f64 = cz + sp * math3d.sin_f64(theta) * sz * rad_mod
+            mesh_push_vert(m, px, py, pz, u * 2.0, v * 2.0)
+            s += 1
+        r += 1
+    bind stride: i64 = segs + 1
+    r = 0
+    loop while r < rings
+        var s: i64 = 0
+        loop while s < segs
+            bind i0: i64 = base_v + r * stride + s
+            bind i1: i64 = i0 + stride
+            mesh_push_tri(m, i0, i1, i0 + 1)
+            mesh_push_tri(m, i0 + 1, i1, i1 + 1)
+            s += 1
+        r += 1
+
+-- Beveled weathered stone pathway slab (for temple paths, bridges, and RPG trails)
+pub op mesh_add_stone_slab(m: i64, cx: f64, y_top: f64, cz: f64, w: f64, h: f64, d: f64) -> ()
+    mesh_add_box(m, cx, y_top - h * 0.5, cz, w, h, d)
+    -- Slightly inset chamfered top cap for crisp edge specular catch
+    mesh_add_box(m, cx, y_top + 0.015, cz, w * 0.92, 0.03, d * 0.92)
+
 -- Translates all vertices in place and updates AABB (for composing multi-part models).
 pub op mesh_translate_inplace(m: i64, dx: f64, dy: f64, dz: f64) -> ()
     bind vc: i64 = rt_load_i64(m, 0)

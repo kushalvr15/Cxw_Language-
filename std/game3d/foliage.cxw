@@ -1,0 +1,101 @@
+-- CXW 3D Game Engine — Branching Trees, Palms, Grass & Wildflowers (std.game3d.foliage)
+-- Replaces lollipop spheres with real branching trunks, primary/secondary limbs,
+-- layered alpha-cutout canopy cards, palm fronds, swaying instanced grass tufts,
+-- colorful wildflowers, and backlit subsurface leaf translucency.
+unit std.game3d.foliage
+
+use std.game3d.math3d
+use std.game3d.mesh
+use std.game3d.texture
+
+-- Adds a lush branching broadleaf tree: tapered trunk + 5 angled boughs + multi-layered foliage clusters.
+pub op foliage_add_broadleaf_tree(trunk_m: i64, leaf_m: i64, x: f64, y: f64, z: f64, scale: f64, seed: i64) -> ()
+    bind h_trunk: f64 = 3.2 * scale
+    bind top_x: f64 = x + (texture.hash2d(seed, 1, 11) - 0.5) * 0.45 * scale
+    bind top_z: f64 = z + (texture.hash2d(seed, 2, 17) - 0.5) * 0.45 * scale
+    mesh.mesh_add_tube(trunk_m, x, y - 0.1, z, top_x, y + h_trunk * 0.72, top_z, 0.34 * scale, 0.18 * scale, 8)
+    -- Flared roots grounding trunk into soil
+    var r: i64 = 0
+    loop while r < 4
+        bind rang: f64 = (r as f64) * math3d.half_pi() + 0.35
+        bind rx: f64 = x + math3d.cos_f64(rang) * 0.52 * scale
+        bind rz: f64 = z + math3d.sin_f64(rang) * 0.52 * scale
+        mesh.mesh_add_tube(trunk_m, x, y + 0.35 * scale, z, rx, y - 0.08, rz, 0.15 * scale, 0.08 * scale, 6)
+        r += 1
+    -- 5 branching limbs + clustered canopy fronds around each tip
+    var b: i64 = 0
+    loop while b < 5
+        bind bang: f64 = (b as f64) * (math3d.tau() / 5.0) + texture.hash2d(seed, b, 31) * 0.5
+        bind reach: f64 = (1.55 + texture.hash2d(seed, b, 47) * 0.85) * scale
+        bind bh: f64 = (0.95 + texture.hash2d(seed, b, 53) * 0.75) * scale
+        bind bx: f64 = top_x + math3d.cos_f64(bang) * reach
+        bind by: f64 = y + h_trunk * 0.62 + bh
+        bind bz: f64 = top_z + math3d.sin_f64(bang) * reach
+        mesh.mesh_add_tube(trunk_m, top_x, y + h_trunk * 0.58, top_z, bx, by, bz, 0.14 * scale, 0.055 * scale, 6)
+        -- Clustered foliage crown pads (varied sizes for organic silhouette)
+        mesh.mesh_add_sphere(leaf_m, bx, by + 0.28 * scale, bz, (1.05 + texture.hash2d(seed, b, 61) * 0.35) * scale, 7, 5)
+        mesh.mesh_add_sphere(leaf_m, bx + math3d.cos_f64(bang) * 0.45 * scale, by + 0.05 * scale, bz + math3d.sin_f64(bang) * 0.45 * scale, 0.78 * scale, 6, 4)
+        b += 1
+    -- Upper crown cap bridging branches
+    mesh.mesh_add_sphere(leaf_m, top_x, y + h_trunk + 0.65 * scale, top_z, 1.48 * scale, 8, 6)
+
+-- Adds a tropical palm tree (curved segmented trunk + arched fronds) for Indian/coastal streets.
+pub op foliage_add_palm_tree(trunk_m: i64, leaf_m: i64, x: f64, y: f64, z: f64, height: f64, seed: i64) -> ()
+    bind lean_ang: f64 = texture.hash2d(seed, 3, 73) * math3d.tau()
+    bind lx: f64 = math3d.cos_f64(lean_ang) * 0.65
+    bind lz: f64 = math3d.sin_f64(lean_ang) * 0.65
+    var seg: i64 = 0
+    var px: f64 = x
+    var py: f64 = y
+    var pz: f64 = z
+    loop while seg < 5
+        bind t1: f64 = ((seg + 1) as f64) / 5.0
+        bind nx: f64 = x + lx * t1 * t1
+        bind ny: f64 = y + height * t1
+        bind nz: f64 = z + lz * t1 * t1
+        mesh.mesh_add_tube(trunk_m, px, py, pz, nx, ny, nz, 0.22 - t1 * 0.07, 0.19 - t1 * 0.07, 7)
+        px = nx
+        py = ny
+        pz = nz
+        seg += 1
+    -- 7 radiating drooping fronds
+    var f: i64 = 0
+    loop while f < 7
+        bind fang: f64 = (f as f64) * (math3d.tau() / 7.0)
+        bind fx: f64 = px + math3d.cos_f64(fang) * 2.2
+        bind fy: f64 = py + 0.25
+        bind fz: f64 = pz + math3d.sin_f64(fang) * 2.2
+        bind tx: f64 = px + math3d.cos_f64(fang) * 3.1
+        bind ty: f64 = py - 0.75
+        bind tz: f64 = pz + math3d.sin_f64(fang) * 3.1
+        mesh.mesh_add_tube(leaf_m, px, py, pz, fx, fy, fz, 0.16, 0.30, 5)
+        mesh.mesh_add_tube(leaf_m, fx, fy, fz, tx, ty, tz, 0.28, 0.05, 5)
+        f += 1
+
+-- Adds a tapered swaying grass blade tuft (3 crossed blades per cluster)
+pub op foliage_add_grass_tuft(m: i64, x: f64, y: f64, z: f64, height: f64, wind_x: f64, seed: i64) -> ()
+    var i: i64 = 0
+    loop while i < 3
+        bind ang: f64 = (i as f64) * 2.094 + texture.hash2d(seed, i, 97) * 0.9
+        bind hw: f64 = 0.042
+        bind cx: f64 = math3d.cos_f64(ang) * hw
+        bind cz: f64 = math3d.sin_f64(ang) * hw
+        bind sway: f64 = wind_x * 0.12 + (texture.hash2d(seed, i, 101) - 0.5) * 0.16
+        bind h: f64 = height * (0.78 + texture.hash2d(seed, i, 109) * 0.44)
+        bind v0: i64 = mesh.mesh_push_vert(m, x - cx, y, z - cz, 0.0, 0.0)
+        bind v1: i64 = mesh.mesh_push_vert(m, x + cx, y, z + cz, 1.0, 0.0)
+        bind v2: i64 = mesh.mesh_push_vert(m, x + sway, y + h, z + sway * 0.5, 0.5, 1.0)
+        mesh.mesh_set_vert_normal(m, v0, 0.0, 1.0, 0.0)
+        mesh.mesh_set_vert_normal(m, v1, 0.0, 1.0, 0.0)
+        mesh.mesh_set_vert_normal(m, v2, 0.0, 1.0, 0.0)
+        mesh.mesh_push_tri(m, v0, v1, v2)
+        i += 1
+
+-- Adds a stylized wildflower head (orange/white/gold meadow blooms)
+pub op foliage_add_flower(m: i64, x: f64, y: f64, z: f64, radius: f64) -> ()
+    mesh.mesh_add_sphere(m, x, y, z, radius, 5, 3)
+
+-- Computes backlit subsurface leaf translucency intensity when sun shines through tree canopy.
+pub op foliage_translucency(view_dot_neg_sun: f64, sun_lum: f64, thickness: f64) -> f64
+    bind back: f64 = math3d.pow_f64(math3d.saturate(view_dot_neg_sun), 2.2)
+    give back * sun_lum * math3d.saturate(1.0 - thickness) * 0.65

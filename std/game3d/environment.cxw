@@ -1,0 +1,93 @@
+-- CXW 3D Game Engine — Atmosphere, Volumetric Clouds & Post-FX (std.game3d.environment)
+-- AAA-style mobile/desktop atmosphere:
+--   * Rayleigh/Mie sunset & midday sky gradients
+--   * Multi-octave FBM volumetric cumulus clouds with sunlit golden silver-lining
+--   * Volumetric sun god-ray shafts & corona glow
+--   * Height-based exponential atmospheric fog (thicker warm mist in valleys)
+--   * Post-processing bloom highlight boost, warm/cool color grade & vignette
+unit std.game3d.environment
+
+use std.game3d.math3d
+use std.game3d.texture
+
+-- Evaluates crisp daytime or golden-hour sky WITH volumetric FBM cumulus clouds.
+-- time_mood: 0.0 = bright vivid blue day sky, 1.0 = warm dramatic golden sunset.
+pub op env_eval_sky_clouds(dx: f64, dy: f64, dz: f64, sx: f64, sy: f64, sz: f64, time_mood: f64, out_rgb: i64) -> ()
+    bind mood: f64 = math3d.saturate(time_mood)
+    bind elev: f64 = math3d.saturate(dy * 1.85)
+    bind p_e: f64 = math3d.pow_f64(elev, 0.50)
+
+    -- Zenith & horizon base palette blended between clear blue day and golden sunset
+    bind zr: f64 = math3d.lerp(0.06, 0.14, mood)
+    bind zg: f64 = math3d.lerp(0.28, 0.24, mood)
+    bind zb: f64 = math3d.lerp(0.88, 0.62, mood)
+    bind hr: f64 = math3d.lerp(0.55, 1.42, mood)
+    bind hg: f64 = math3d.lerp(0.76, 0.72, mood)
+    bind hb: f64 = math3d.lerp(0.96, 0.42, mood)
+
+    var r: f64 = math3d.lerp(hr, zr, p_e)
+    var g: f64 = math3d.lerp(hg, zg, p_e)
+    var b: f64 = math3d.lerp(hb, zb, p_e)
+
+    -- Horizon Mie scatter glow band
+    bind hz: f64 = math3d.pow_f64(1.0 - math3d.saturate(math3d.abs_f64(dy) * 3.6), 2.5)
+    r = r + hz * math3d.lerp(0.18, 0.68, mood)
+    g = g + hz * math3d.lerp(0.22, 0.34, mood)
+    b = b + hz * math3d.lerp(0.26, 0.12, mood)
+
+    -- Sun disc & golden corona (volumetric god-ray base)
+    bind dot_s: f64 = math3d.saturate(dx * sx + dy * sy + dz * sz)
+    bind corona: f64 = math3d.pow_f64(dot_s, 10.0) * math3d.lerp(0.42, 1.05, mood)
+    bind shaft: f64 = math3d.pow_f64(dot_s, 4.0) * math3d.lerp(0.10, 0.34, mood)
+    bind sun_disc: f64 = math3d.smoothstep(0.9965, 0.9990, dot_s) * 10.0
+    r = r + (corona + shaft) * 1.35 + sun_disc * 1.45
+    g = g + (corona + shaft) * 0.85 + sun_disc * 1.18
+    b = b + (corona + shaft) * 0.40 + sun_disc * 0.72
+
+    -- Planar-projected FBM cumulus cloud deck above the horizon
+    when dy > 0.04
+        bind inv_y: f64 = 1.0 / (dy + 0.18)
+        bind cu: f64 = dx * inv_y * 1.15 + 1.7
+        bind cv: f64 = dz * inv_y * 1.15 - 0.8
+        bind n_base: f64 = texture.fbm_2d(cu, cv, 3, 211)
+        bind n_det: f64 = texture.value_noise(cu * 3.1, cv * 3.1, 317)
+        bind density: f64 = math3d.smoothstep(0.44, 0.76, n_base * 0.78 + n_det * 0.22)
+        bind fade_hz: f64 = math3d.smoothstep(0.04, 0.22, dy)
+        bind alpha: f64 = density * fade_hz * 0.86
+        when alpha > 0.01
+            -- Sunlit top + warm peach/silver-lining underside
+            bind lit: f64 = math3d.saturate(0.55 + n_det * 0.40 + math3d.pow_f64(dot_s, 3.0) * 0.65)
+            bind cr: f64 = math3d.lerp(0.48, 1.38, lit) * math3d.lerp(0.92, 1.12, mood)
+            bind cg: f64 = math3d.lerp(0.46, 1.12, lit) * math3d.lerp(0.95, 0.84, mood)
+            bind cb: f64 = math3d.lerp(0.56, 0.94, lit) * math3d.lerp(1.04, 0.68, mood)
+            r = math3d.lerp(r, cr, alpha)
+            g = math3d.lerp(g, cg, alpha)
+            b = math3d.lerp(b, cb, alpha)
+
+    rt_store_f64(out_rgb, 0, r)
+    rt_store_f64(out_rgb, 1, g)
+    rt_store_f64(out_rgb, 2, b)
+
+-- Height-based exponential atmospheric fog factor in [0..1]
+pub op env_height_fog_factor(dist: f64, world_y: f64, base_density: f64, height_falloff: f64) -> f64
+    bind h_scale: f64 = math3d.exp_f64(-math3d.max_f64(0.0, world_y) * height_falloff)
+    give math3d.saturate(1.0 - math3d.exp_f64(-dist * base_density * h_scale))
+
+-- Soft volumetric sun god-ray boost for foreground silhouettes facing toward the sun
+pub op env_god_ray_scatter(view_dot_sun: f64, depth: f64, mood: f64) -> f64
+    bind phase: f64 = math3d.pow_f64(math3d.saturate(view_dot_sun), 6.0)
+    bind dist_fac: f64 = math3d.saturate(depth / 38.0)
+    give phase * dist_fac * math3d.lerp(0.08, 0.42, math3d.saturate(mood))
+
+-- Soft cinematic radial bloom halo contribution for HDR values above threshold
+pub op env_bloom_boost(lum: f64, threshold: f64, strength: f64) -> f64
+    when lum <= threshold
+        give 0.0
+    give (lum - threshold) * strength
+
+-- Subtle radial screen vignette multiplier in [1-strength .. 1.0]
+pub op env_vignette(u: f64, v: f64, strength: f64) -> f64
+    bind dx: f64 = (u - 0.5) * 2.0
+    bind dy: f64 = (v - 0.5) * 2.0
+    bind d2: f64 = math3d.saturate(dx * dx + dy * dy)
+    give math3d.clamp_f64(1.0 - d2 * strength * 0.45, 0.55, 1.0)

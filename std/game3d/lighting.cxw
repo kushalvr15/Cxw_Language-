@@ -156,6 +156,37 @@ pub op eval_day_cycle_sun(hour_24: f64, out_dir: i64) -> f64
         give 0.08
     give math3d.lerp(0.35, 3.2, math3d.saturate(sy))
 
+-- Backlit subsurface translucency for leaves, grass blades, and flower petals
+pub op eval_foliage_sss(normal_y: f64, n_dot_l: f64, view_dot_neg_sun: f64, sun_lum: f64) -> f64
+    bind wrap: f64 = math3d.saturate((n_dot_l + 0.55) / 1.55)
+    bind back: f64 = math3d.pow_f64(math3d.saturate(view_dot_neg_sun), 2.5) * 0.55
+    bind crown_boost: f64 = math3d.lerp(0.65, 1.35, math3d.saturate(normal_y * 0.5 + 0.5))
+    give (wrap * crown_boost + back) * sun_lum * 0.48
+
+-- Perturbs surface normal from finite-difference height gradients (crisp bump/normal detail)
+pub op perturb_normal_into(out_n: i64, nx: f64, ny: f64, nz: f64, dh_dx: f64, dh_dz: f64, strength: f64) -> ()
+    var rx: f64 = nx - dh_dx * strength
+    var ry: f64 = ny
+    var rz: f64 = nz - dh_dz * strength
+    bind l: f64 = math3d.v3_len(rx, ry, rz)
+    when l > math3d.eps()
+        rx = rx / l
+        ry = ry / l
+        rz = rz / l
+    rt_store_f64(out_n, 0, rx)
+    rt_store_f64(out_n, 1, ry)
+    rt_store_f64(out_n, 2, rz)
+
+-- Cinematic split-tone grading (cool teal/indigo shadows + warm golden highlights)
+pub op color_grade_split_tone(out_rgb: i64, r: f64, g: f64, b: f64, strength: f64) -> ()
+    bind lum: f64 = math3d.saturate(r * 0.2126 + g * 0.7152 + b * 0.0722)
+    bind s: f64 = math3d.saturate(strength)
+    bind sh_w: f64 = (1.0 - lum) * s * 0.14
+    bind hi_w: f64 = lum * s * 0.16
+    rt_store_f64(out_rgb, 0, math3d.max_f64(0.0, r - sh_w * 0.45 + hi_w * 1.15))
+    rt_store_f64(out_rgb, 1, math3d.max_f64(0.0, g - sh_w * 0.10 + hi_w * 0.55))
+    rt_store_f64(out_rgb, 2, math3d.max_f64(0.0, b + sh_w * 1.05 - hi_w * 0.42))
+
 -- ── ACES Filmic Tone Mapping & Gamma ──────────────────────────────────────────
 
 pub op tonemap_aces_channel(x: f64) -> f64

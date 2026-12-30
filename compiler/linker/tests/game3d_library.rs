@@ -49,6 +49,10 @@ fn load_game3d_files() -> Vec<(String, String)> {
         "std/game3d/mobile_target.cxw",
         "std/game3d/web3d.cxw",
         "std/game3d/pipeline.cxw",
+        "std/game3d/shadows.cxw",
+        "std/game3d/environment.cxw",
+        "std/game3d/terrain.cxw",
+        "std/game3d/foliage.cxw",
     ];
     rels.iter()
         .map(|r| {
@@ -147,6 +151,10 @@ use std.game3d.audio
 use std.game3d.mobile_target
 use std.game3d.web3d
 use std.game3d.pipeline
+use std.game3d.shadows
+use std.game3d.environment
+use std.game3d.terrain
+use std.game3d.foliage
 
 op main() -> i32
     var fails: i32 = 0
@@ -343,11 +351,51 @@ op main() -> i32
     vehicle_bike.bike_model_free(b_mod)
     humanoid.humanoid_free(h_char)
 
+    -- 15. AAA visual upgrades: PCF shadows, volumetric clouds, terrain splatting, branching/palm foliage & new textures
+    bind sm: i64 = shadows.shadow_new(64, 15.0, 40.0)
+    shadows.shadow_setup_light(sm, 0.5, 0.7, 0.5, 0.0, 0.0, 0.0)
+    shadows.shadow_splat_sphere(sm, 0.0, 2.0, 0.0, 1.4)
+    bind sh_in: f64 = shadows.shadow_sample_pcf(sm, -1.4, 0.0, -1.4, 0.8)
+    bind sh_out: f64 = shadows.shadow_sample_pcf(sm, 8.0, 0.0, 8.0, 0.8)
+    shadows.shadow_free(sm)
+    bind sky_rgb: i64 = math3d.vec3_zero()
+    environment.env_eval_sky_clouds(0.2, 0.35, -0.9, 0.3, 0.25, -0.9, 0.85, sky_rgb)
+    bind sky_r: f64 = math3d.vec3_x(sky_rgb)
+    bind gr_s: f64 = environment.env_god_ray_scatter(0.95, 25.0, 0.9)
+    math3d.vec3_free(sky_rgb)
+    bind tw_buf: i64 = math3d.vec3_zero()
+    terrain.terrain_splat_weights(0.0, -10.0, 0.98, 2.5, tw_buf)
+    bind path_w: f64 = math3d.vec3_y(tw_buf)
+    math3d.vec3_free(tw_buf)
+    bind tr_m: i64 = mesh.mesh_new(128, 256)
+    bind lf_m: i64 = mesh.mesh_new(256, 512)
+    foliage.foliage_add_broadleaf_tree(tr_m, lf_m, 0.0, 0.0, 0.0, 1.0, 7)
+    foliage.foliage_add_palm_tree(tr_m, lf_m, 5.0, 0.0, 0.0, 6.0, 13)
+    foliage.foliage_add_grass_tuft(lf_m, 1.0, 0.0, 1.0, 0.45, 0.2, 3)
+    mesh.mesh_add_rock_cliff(tr_m, -6.0, 2.0, -10.0, 3.0, 4.0, 3.0, 5)
+    mesh.mesh_add_stone_slab(tr_m, 0.0, 0.05, 2.0, 2.0, 0.2, 1.6)
+    bind tr_tris: i64 = mesh.mesh_tri_count(tr_m)
+    bind lf_tris: i64 = mesh.mesh_tri_count(lf_m)
+    mesh.mesh_free(tr_m)
+    mesh.mesh_free(lf_m)
+    bind cob_t: i64 = texture.tex_gen_cobblestone(32, 9)
+    bind leaf_t: i64 = texture.tex_gen_leaf_cluster(32, 19)
+    bind grs_t: i64 = texture.tex_gen_lush_grass(32, 29)
+    bind rk_t: i64 = texture.tex_gen_cliff_rock(32, 39)
+    bind ok_tex: bool = texture.tex_width(cob_t) == 32 and texture.tex_width(leaf_t) == 32 and texture.tex_width(grs_t) == 32 and texture.tex_width(rk_t) == 32
+    texture.tex_free(cob_t)
+    texture.tex_free(leaf_t)
+    texture.tex_free(grs_t)
+    texture.tex_free(rk_t)
+    when sh_in >= 0.99 or sh_out < 0.99 or sky_r <= 0.0 or gr_s <= 0.05 or path_w <= 0.5 or tr_tris < 100 or lf_tris < 100 or !ok_tex
+        println_text("FAIL aaa_upgrades")
+        fails += 1
+
     when fails == 0
-        println_text("ALL_14_GAME3D_CHECKS_PASS")
+        println_text("ALL_15_GAME3D_CHECKS_PASS")
     give fails
 "#;
     let (ec, stdout) = compile_and_run_game3d("game3d_verify", "tests/game3d_verify.cxw", driver);
     assert_eq!(ec, 0, "game3d_verify failed with exit {}:\n{}", ec, stdout);
-    assert!(stdout.contains("ALL_14_GAME3D_CHECKS_PASS"), "stdout:\n{}", stdout);
+    assert!(stdout.contains("ALL_15_GAME3D_CHECKS_PASS"), "stdout:\n{}", stdout);
 }

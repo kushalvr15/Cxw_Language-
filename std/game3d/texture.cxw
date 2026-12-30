@@ -250,6 +250,140 @@ pub op tex_gen_brushed_metal(size: i64, base_lum: i64, seed: i64) -> i64
         y += 1
     give t
 
+-- Interlocking cobblestone/brick pavement (grey pavers with recessed dark mortar grooves)
+pub op tex_gen_cobblestone(size: i64, seed: i64) -> i64
+    bind t: i64 = tex_new(size, size)
+    bind rows: i64 = 8
+    bind row_h: i64 = size / rows
+    bind col_w: i64 = size / 4
+    var y: i64 = 0
+    loop while y < size
+        bind ry: i64 = y / row_h
+        bind ly: i64 = y % row_h
+        bind x_shift: i64 = (ry % 2) * (col_w / 2)
+        var x: i64 = 0
+        loop while x < size
+            bind sx: i64 = (x + x_shift) % size
+            bind rx: i64 = sx / col_w
+            bind lx: i64 = sx % col_w
+            bind is_mortar: bool = ly <= 1 or lx <= 1
+            when is_mortar
+                bind mn: i64 = (hash2d(x, y, seed) * 14.0) as i64
+                tex_set_px(t, x, y, 42 + mn, 40 + mn, 38 + mn, 255)
+            else
+                bind brick_v: f64 = hash2d(rx, ry, seed + 5)
+                bind grit: f64 = fbm_2d((x as f64) * 0.25, (y as f64) * 0.25, 2, seed + 13)
+                bind base: i64 = 104 + (brick_v * 38.0) as i64 + (grit * 24.0) as i64
+                var bevel: i64 = 0
+                when ly == 2 or lx == 2
+                    bevel = 14
+                else when ly == row_h - 1 or lx == col_w - 1
+                    bevel = -18
+                tex_set_px(t, x, y, base + bevel + 4, base + bevel, base + bevel - 4, 255)
+            x += 1
+        y += 1
+    give t
+
+-- Lush stylized meadow grass texture with clover/blade variation
+pub op tex_gen_lush_grass(size: i64, seed: i64) -> i64
+    bind t: i64 = tex_new(size, size)
+    var y: i64 = 0
+    loop while y < size
+        var x: i64 = 0
+        loop while x < size
+            bind u: f64 = (x as f64) / (size as f64)
+            bind v: f64 = (y as f64) / (size as f64)
+            bind patch: f64 = fbm_2d(u * 8.0, v * 8.0, 3, seed)
+            bind blade: f64 = hash2d(x, y, seed + 17)
+            bind r: i64 = 38 + (patch * 48.0 + blade * 20.0) as i64
+            bind g: i64 = 108 + (patch * 72.0 + blade * 26.0) as i64
+            bind b: i64 = 18 + (patch * 22.0 + blade * 10.0) as i64
+            tex_set_px(t, x, y, r, g, b, 255)
+            x += 1
+        y += 1
+    give t
+
+-- Stratified warm sandstone/limestone cliff rock texture
+pub op tex_gen_cliff_rock(size: i64, seed: i64) -> i64
+    bind t: i64 = tex_new(size, size)
+    var y: i64 = 0
+    loop while y < size
+        var x: i64 = 0
+        loop while x < size
+            bind u: f64 = (x as f64) / (size as f64)
+            bind v: f64 = (y as f64) / (size as f64)
+            bind warp: f64 = fbm_2d(u * 4.0, v * 4.0, 2, seed) * 0.14
+            bind strata: f64 = math3d.sin_f64((v + warp) * 32.0) * 0.5 + 0.5
+            bind crack: f64 = fbm_2d(u * 12.0, v * 6.0, 3, seed + 29)
+            bind r: i64 = 112 + (strata * 48.0 + crack * 28.0) as i64
+            bind g: i64 = 88 + (strata * 38.0 + crack * 24.0) as i64
+            bind b: i64 = 66 + (strata * 28.0 + crack * 20.0) as i64
+            tex_set_px(t, x, y, r, g, b, 255)
+            x += 1
+        y += 1
+    give t
+
+-- Warm packed terracotta dirt trail with pebbles
+pub op tex_gen_dirt_path(size: i64, seed: i64) -> i64
+    bind t: i64 = tex_new(size, size)
+    var y: i64 = 0
+    loop while y < size
+        var x: i64 = 0
+        loop while x < size
+            bind u: f64 = (x as f64) / (size as f64)
+            bind v: f64 = (y as f64) / (size as f64)
+            bind m: f64 = fbm_2d(u * 10.0, v * 10.0, 3, seed)
+            bind p: f64 = hash2d(x, y, seed + 41)
+            bind r: i64 = 136 + (m * 52.0 + p * 16.0) as i64
+            bind g: i64 = 88 + (m * 36.0 + p * 12.0) as i64
+            bind b: i64 = 52 + (m * 24.0 + p * 10.0) as i64
+            tex_set_px(t, x, y, r, g, b, 255)
+            x += 1
+        y += 1
+    give t
+
+-- Vertical fissured tree bark texture
+pub op tex_gen_bark(size: i64, seed: i64) -> i64
+    bind t: i64 = tex_new(size, size)
+    var y: i64 = 0
+    loop while y < size
+        var x: i64 = 0
+        loop while x < size
+            bind u: f64 = (x as f64) / (size as f64)
+            bind v: f64 = (y as f64) / (size as f64)
+            bind furrow: f64 = fbm_2d(u * 16.0, v * 3.0, 3, seed)
+            bind r: i64 = 46 + (furrow * 48.0) as i64
+            bind g: i64 = 32 + (furrow * 34.0) as i64
+            bind b: i64 = 20 + (furrow * 22.0) as i64
+            tex_set_px(t, x, y, r, g, b, 255)
+            x += 1
+        y += 1
+    give t
+
+-- Alpha-cutout branching leaf cluster texture (alpha=0 gaps create dappled realistic foliage silhouettes!)
+pub op tex_gen_leaf_cluster(size: i64, seed: i64) -> i64
+    bind t: i64 = tex_new(size, size)
+    var y: i64 = 0
+    loop while y < size
+        var x: i64 = 0
+        loop while x < size
+            bind u: f64 = (x as f64) / (size as f64) * 2.0 - 1.0
+            bind v: f64 = (y as f64) / (size as f64) * 2.0 - 1.0
+            bind dist: f64 = math3d.sqrt_f64(u * u + v * v)
+            bind n: f64 = fbm_2d((u + 1.0) * 5.0, (v + 1.0) * 5.0, 3, seed)
+            bind mask: f64 = (1.0 - dist * 0.88) + (n - 0.48) * 0.85
+            when mask > 0.34
+                bind sun_tip: f64 = math3d.saturate(n * 1.25 - dist * 0.25)
+                bind r: i64 = 42 + (sun_tip * 92.0) as i64
+                bind g: i64 = 98 + (sun_tip * 96.0) as i64
+                bind b: i64 = 20 + (sun_tip * 28.0) as i64
+                tex_set_px(t, x, y, r, g, b, 255)
+            else
+                tex_set_px(t, x, y, 28, 68, 16, 0)
+            x += 1
+        y += 1
+    give t
+
 -- Sobel height-to-tangent-space normal map generator (uses R channel as height)
 pub op tex_gen_normal_from_height(src: i64, strength: f64) -> i64
     bind w: i64 = rt_load_i64(src, 0)

@@ -5,7 +5,7 @@ Pure native CXW 3D game engine standard library (**zero Python, zero libc, zero 
 - **Mobile-first**: tailored for Android (**Vulkan** primary / GLES3 fallback) and iOS (**Metal** primary) with TBDR transient attachments, ASTC/ETC2 compression budgeting, Dynamic Resolution Scaling (DRS), thermal throttling governor, and notch-aware multi-touch HUD layouts.
 - **Web 3D ready**: Three.js-style WebGPU/WebGL2 scene descriptor export plus quantized `i16` binary delta-state compression so servers send only changed entities (minimal server CPU & bandwidth) while browsers interpolate smoothly.
 - **Honest verification status**:
-  - `VERIFIED` (CPU execution, native static ELF64 x86-64 binaries): all 20 modules under `std/game3d/`, SSE2 `f64` heap/sqrt/bitcast runtime intrinsics, and `compiler/linker/tests/game3d_library.rs`.
+  - `VERIFIED` (CPU execution, native static ELF64 x86-64 binaries): all 24 modules under `std/game3d/`, SSE2 `f64` heap/sqrt/bitcast runtime intrinsics, and `compiler/linker/tests/game3d_library.rs`.
   - `PLANNED / BLOCKED` (requires target hardware/SDKs): final Android NDK/Vulkan APK packaging, iOS Xcode/Metal IPA packaging, and browser WebGPU/WebGL2 runtime shells.
 
 ## Runtime Intrinsics Added
@@ -26,10 +26,14 @@ Minimal pure-SSE2 / x86-64 freestanding helpers in `runtime/filesystem/io.s` (re
 | --- | --- |
 | `std.game3d.math3d` | Pure-CXW `sin/cos/tan/atan/atan2/asin/acos/exp/ln/pow` (zero libm), SSE2 `fbuf`, zero-alloc `Vec3`, `Quat` (SLERP), `Mat4` (perspective/look-at/transform) |
 | `std.game3d.camera` | Speed-reactive chase cam, cockpit cam, screen projection, Gribb/Hartmann 6-plane frustum extraction |
-| `std.game3d.mesh` | Procedural 3D model making in code: box, plane, stunt ramp, UV sphere, cylinder, wheel torus, smooth area-weighted normals, AABB, merge, Wavefront `.OBJ` exporter |
-| `std.game3d.texture` | RGBA8 buffers, bilinear sampling, hash noise/FBM, asphalt road, building facade, human skin, woven fabric, brushed metal, Sobel normal maps, box mipmaps, ASTC/ETC2/BC7 sizing |
+| `std.game3d.mesh` | Procedural 3D model making in code: box, plane, stunt ramp, UV sphere, cylinder, wheel torus, oriented tube, sculpted rock cliff, beveled stone slab, smooth normals, AABB, merge, Wavefront `.OBJ` exporter |
+| `std.game3d.texture` | RGBA8 buffers, bilinear sampling, noise/FBM, asphalt, buildings, skin, fabric, brushed metal, cobblestone, lush grass, cliff rock, dirt path, tree bark, alpha-cutout leaf clusters, Sobel normal maps, mipmaps, ASTC/ETC2/BC7 sizing |
 | `std.game3d.material` | PBR metallic-roughness + clearcoat (bike paint/helmet) + SSS (human skin) + sheen (fabric) + emissive (lights) + state-sort keys + 12 curated presets |
-| `std.game3d.lighting` | Cook-Torrance GGX BRDF, Smith-Schlick, Fresnel-Schlick, SSS wrap skin lighting, Indian day/golden-hour/night sun cycle, point/spot attenuation, hemisphere IBL, ACES filmic tone map, sRGB, CSM splits, mobile light culling |
+| `std.game3d.lighting` | Cook-Torrance GGX BRDF, Smith-Schlick, Fresnel-Schlick, SSS wrap skin lighting, backlit foliage translucency, normal bump perturbation, split-tone grading, day/golden-hour/night sun, ACES filmic tone map, sRGB, CSM splits, mobile light culling |
+| `std.game3d.shadows` | Orthographic directional shadow map, occluder sphere splatting, slope-scale bias, and 3×3 PCF soft shadow filtering |
+| `std.game3d.environment` | Rayleigh/Mie day & sunset skybox, volumetric FBM cumulus clouds, sun god-ray scatter, height-based exponential fog, bloom boost, vignette |
+| `std.game3d.terrain` | Procedural heightmap terrain (rolling valleys, winding paths, cliff ridges), finite-difference normals, grass/path/rock slope splatting |
+| `std.game3d.foliage` | Branching broadleaf trees (flared roots, limbs, layered crowns), tropical palm trees, swaying grass tufts, wildflowers, backlit leaf translucency |
 | `std.game3d.culling` | Back-face, 6-plane frustum (sphere & AABB p-vertex), screen-pixel coverage culling, software Hi-Z coarse occlusion depth grid, PVS sector bitmask, cull telemetry |
 | `std.game3d.spatial` | AABB overlap/merge/surface-area, Slab ray-AABB intersection, O(1) 2D spatial hash grid |
 | `std.game3d.lod` | Screen-coverage LOD0..LOD3/Impostor/Culled with hysteresis band, thermal LOD bias, material state-key draw-call batch sorter |
