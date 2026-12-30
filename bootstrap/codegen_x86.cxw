@@ -1,0 +1,30 @@
+unit bootstrap.codegen_x86
+
+-- Calling convention IDs
+pub const ABI_SYSV64: i64 = 1
+pub const ABI_WIN64: i64 = 2
+pub const ABI_AAPCS64: i64 = 3
+
+-- Returns number of integer register arguments per ABI
+pub op abi_arg_regs(abi: i64) -> i64
+    when abi == ABI_SYSV64
+        give 6
+    when abi == ABI_WIN64
+        give 4
+    when abi == ABI_AAPCS64
+        give 8
+    give 0
+
+-- Returns mandatory caller shadow space bytes per ABI
+pub op abi_shadow_bytes(abi: i64) -> i64
+    when abi == ABI_WIN64
+        give 32
+    give 0
+
+-- Computes 16-byte aligned stack frame size matching compiler/backend
+pub op compute_frame_bytes(slot_count: i64, abi: i64) -> i64
+    bind raw: i64 = (slot_count * 8) + abi_shadow_bytes(abi)
+    bind rem: i64 = raw % 16
+    when rem == 0
+        give raw
+    give raw + (16 - rem)

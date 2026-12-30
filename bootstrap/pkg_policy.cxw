@@ -1,0 +1,22 @@
+unit bootstrap.pkg_policy
+
+pub const DEFAULT_VRAM_POOL_MB: i64 = 6144
+pub const LEVEL_A_NATIVE: i64 = 1
+pub const LEVEL_B_ADAPTER: i64 = 2
+pub const LEVEL_C_RUNTIME: i64 = 3
+pub const POLICY_FORBIDDEN: i64 = 901
+
+-- Language policy gate implemented natively in CXW (1=C, 2=Cpp/Rust, 3=JVM/CLR/JS, 9=Python)
+pub op classify_lang_policy(lang_id: i64) -> i64
+    when lang_id == 9
+        give POLICY_FORBIDDEN
+    when lang_id == 1
+        give LEVEL_A_NATIVE
+    when lang_id == 2
+        give LEVEL_B_ADAPTER
+    when lang_id == 3
+        give LEVEL_C_RUNTIME
+    give LEVEL_B_ADAPTER
+
+pub op is_valid_vram_budget(mb: i64) -> bool
+    give mb > 0 and mb <= 1048576

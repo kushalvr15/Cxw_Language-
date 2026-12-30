@@ -1,0 +1,65 @@
+unit bootstrap.lexer
+
+-- Token kind constants (CXW-in-CXW bootstrap lexer core)
+pub const TOK_EOF: i64 = 0
+pub const TOK_NEWLINE: i64 = 1
+pub const TOK_INDENT: i64 = 2
+pub const TOK_DEDENT: i64 = 3
+pub const TOK_IDENT: i64 = 4
+pub const TOK_INT: i64 = 5
+pub const TOK_OP: i64 = 6
+
+-- ASCII classification helpers implemented natively in CXW
+pub op is_space(ch: i64) -> bool
+    give ch == 32
+
+pub op is_tab(ch: i64) -> bool
+    give ch == 9
+
+pub op is_digit(ch: i64) -> bool
+    give ch >= 48 and ch <= 57
+
+pub op is_alpha(ch: i64) -> bool
+    give (ch >= 65 and ch <= 90) or (ch >= 97 and ch <= 122) or ch == 95
+
+pub op is_alnum(ch: i64) -> bool
+    give is_alpha(ch) or is_digit(ch)
+
+-- Indentation policy check: 0 = ok, 104 = mixed, 105 = tab, 106 = bad dedent
+pub op check_indent_rule(saw_space: bool, saw_tab: bool, spaces: i64, prev_level: i64) -> i64
+    when saw_space and saw_tab
+        give 104
+    when saw_tab
+        give 105
+    when spaces < 0
+        give 106
+    when spaces > prev_level
+        give TOK_INDENT
+    when spaces < prev_level
+        give TOK_DEDENT
+    give 0
+
+-- Operator precedence table matching docs/grammar.md
+pub op infix_precedence(op_id: i64) -> i64
+    -- 1=or, 2=and, 3=cmp, 4=bit_or, 5=bit_xor, 6=bit_and, 7=shift, 8=add/sub, 9=mul/div/rem, 10=pow
+    when op_id == 1
+        give 0
+    when op_id == 2
+        give 1
+    when op_id == 3
+        give 2
+    when op_id == 4
+        give 3
+    when op_id == 5
+        give 4
+    when op_id == 6
+        give 5
+    when op_id == 7
+        give 6
+    when op_id == 8
+        give 7
+    when op_id == 9
+        give 8
+    when op_id == 10
+        give 9
+    give -1

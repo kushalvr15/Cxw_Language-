@@ -1,0 +1,45 @@
+unit bootstrap.ir_ops
+
+-- IR opcode IDs matching compiler/ir
+pub const OP_ADD: i64 = 1
+pub const OP_SUB: i64 = 2
+pub const OP_MUL: i64 = 3
+pub const OP_DIV: i64 = 4
+pub const OP_REM: i64 = 5
+pub const OP_EQ: i64 = 6
+pub const OP_LT: i64 = 7
+pub const OP_GT: i64 = 8
+
+-- Native CXW constant-folding engine for integer binary IR instructions
+pub op fold_binop_i64(op_id: i64, lhs: i64, rhs: i64) -> i64
+    when op_id == OP_ADD
+        give lhs + rhs
+    when op_id == OP_SUB
+        give lhs - rhs
+    when op_id == OP_MUL
+        give lhs * rhs
+    when op_id == OP_DIV and rhs != 0
+        give lhs / rhs
+    when op_id == OP_REM and rhs != 0
+        give lhs % rhs
+    when op_id == OP_EQ
+        when lhs == rhs
+            give 1
+        give 0
+    when op_id == OP_LT
+        when lhs < rhs
+            give 1
+        give 0
+    when op_id == OP_GT
+        when lhs > rhs
+            give 1
+        give 0
+    give 0
+
+-- Native CXW IR validator for balanced Arena and Lease scopes (0 = valid, 703 = unbalanced)
+pub op validate_scope_balance(arena_enters: i64, arena_resets: i64, lease_acquires: i64, lease_releases: i64) -> i64
+    when arena_resets < arena_enters
+        give 703
+    when lease_releases < lease_acquires
+        give 703
+    give 0

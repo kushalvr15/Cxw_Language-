@@ -1,0 +1,56 @@
+unit bootstrap.driver
+
+use bootstrap.lexer
+use bootstrap.ir_ops
+use bootstrap.codegen_x86
+use bootstrap.pkg_policy
+
+pub op test_bootstrap_lexer() -> bool
+    bind ok_alpha: bool = lexer.is_alpha(65) and lexer.is_alnum(57) and (!lexer.is_digit(95))
+    bind ok_ind: bool = lexer.check_indent_rule(true, true, 4, 0) == 104 and lexer.check_indent_rule(false, true, 4, 0) == 105
+    bind ok_prec: bool = lexer.infix_precedence(10) > lexer.infix_precedence(9) and lexer.infix_precedence(9) > lexer.infix_precedence(8)
+    give ok_alpha and ok_ind and ok_prec
+
+pub op test_bootstrap_ir_ops() -> bool
+    bind sum: i64 = ir_ops.fold_binop_i64(ir_ops.OP_ADD, 19, 23)
+    bind prod: i64 = ir_ops.fold_binop_i64(ir_ops.OP_MUL, 6, 7)
+    bind ok_bal: bool = ir_ops.validate_scope_balance(2, 2, 1, 1) == 0
+    bind bad_bal: bool = ir_ops.validate_scope_balance(2, 1, 1, 1) == 703
+    give sum == 42 and prod == 42 and ok_bal and bad_bal
+
+pub op test_bootstrap_codegen() -> bool
+    bind sysv_regs: bool = codegen_x86.abi_arg_regs(codegen_x86.ABI_SYSV64) == 6
+    bind win_frame: bool = codegen_x86.compute_frame_bytes(3, codegen_x86.ABI_WIN64) == 64
+    give sysv_regs and win_frame
+
+pub op test_bootstrap_policy() -> bool
+    bind py_blocked: bool = pkg_policy.classify_lang_policy(9) == pkg_policy.POLICY_FORBIDDEN
+    bind c_level_a: bool = pkg_policy.classify_lang_policy(1) == pkg_policy.LEVEL_A_NATIVE
+    bind vram_ok: bool = pkg_policy.is_valid_vram_budget(pkg_policy.DEFAULT_VRAM_POOL_MB)
+    give py_blocked and c_level_a and vram_ok
+
+op main() -> i32
+    println_text("=== CXW Bootstrap Stage-1 Subset Self-Check ===")
+    var failed: i32 = 0
+    when test_bootstrap_lexer()
+        println_text("PASS bootstrap.lexer")
+    else
+        println_text("FAIL bootstrap.lexer")
+        failed += 1
+    when test_bootstrap_ir_ops()
+        println_text("PASS bootstrap.ir_ops")
+    else
+        println_text("FAIL bootstrap.ir_ops")
+        failed += 1
+    when test_bootstrap_codegen()
+        println_text("PASS bootstrap.codegen_x86")
+    else
+        println_text("FAIL bootstrap.codegen_x86")
+        failed += 1
+    when test_bootstrap_policy()
+        println_text("PASS bootstrap.pkg_policy")
+    else
+        println_text("FAIL bootstrap.pkg_policy")
+        failed += 1
+    println_text("NOTE: Stage-1 covers core compiler subset only; full self-hosting requires file I/O, argv, and heap Vec/Map.")
+    give failed

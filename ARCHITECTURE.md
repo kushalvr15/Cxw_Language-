@@ -64,5 +64,6 @@ DiagnosticBag (Human & JSON rendering)
 - `std/gpu`, `std/graphics`, `std/ai`: native `.cxw` modules compiled directly to standalone static ELF64 executables.
 - Physical GPU kernel execution remains honestly marked `BLOCKED` in this CPU-only VM.
 
-## Planned Stages (Phase 8)
-- **Phase 8**: Self-hosted CXW compiler bootstrap (`Stage-0 → Stage-1 → Stage-2`).
+### Phase 8 — Bootstrap & Self-Hosting Foundation (`IN PROGRESS`)
+- `bootstrap/`: core compiler modules written natively in CXW (`lexer.cxw`, `ir_ops.cxw`, `codegen_x86.cxw`, `pkg_policy.cxw`, `driver.cxw`), verified via `bootstrap/stage0_to_stage1.sh` (identical `.cxw.ir` SHA-256 + standalone static ELF64 execution) and `bootstrap/stage0_to_stage1.ps1`.
+- **Full Stage-2 self-hosting is explicitly NOT yet claimed complete**; remaining prerequisites (file I/O syscalls, `argc`/`argv`, growable heap collections, SSE2 float codegen, full compiler port) are documented in `docs/bootstrap.md`.

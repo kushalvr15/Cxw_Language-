@@ -20,7 +20,7 @@ CXW is an independent, strongly typed, indentation-aware, general-purpose and AI
 | Foreign Discovery, Type Mapper, Bindgen & Converter (Level A/B/C, zero Python) | `interop/c_abi`, `tools/bindgen`, `tools/converter` | VERIFIED |
 | GPU Abstraction, `vram_pool` (6144 MB), AI Autodiff/RAG & ECS | `runtime/gpu` | VERIFIED (CPU execution) / `BLOCKED` (physical GPU hardware absent in VM) |
 | CLI (all 15 commands active) | `tools/cli` | VERIFIED |
-| Phase 8 (Self-Hosting Bootstrap) | — | NOT STARTED |
+| Phase 8 (Bootstrap Self-Hosting) | `bootstrap/*`, `docs/bootstrap.md` | IN PROGRESS (Stage-0→Stage-1 subset verified; full Stage-2 self-hosting NOT yet achieved) |
 
 ## Build & Test
 
@@ -28,16 +28,14 @@ CXW is an independent, strongly typed, indentation-aware, general-purpose and AI
 ```bash
 cargo build
 cargo test
-cargo run --bin cxw -- doctor
-cargo run --bin cxw -- run std/gpu/gpu.cxw std/graphics/graphics.cxw std/ai/ai.cxw std/io/io.cxw examples/p7_gpu_ai_app.cxw --release
+./bootstrap/stage0_to_stage1.sh
 ```
 
 ### Windows PowerShell
 ```powershell
 cargo build
 cargo test
-cargo run --bin cxw -- doctor
-cargo run --bin cxw -- run std\gpu\gpu.cxw std\graphics\graphics.cxw std\ai\ai.cxw std\io\io.cxw examples\p7_gpu_ai_app.cxw --release
+.\bootstrap\stage0_to_stage1.ps1
 ```
 
 > **Platform Verification Note**: Windows 11 x86-64 (PowerShell) is the primary design target. Current live CI/development verification executes on `x86_64-unknown-linux-gnu`; Windows native execution and hardware GPU execution will be verified once tested on those targets.

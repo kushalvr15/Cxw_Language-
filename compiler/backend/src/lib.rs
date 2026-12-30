@@ -211,12 +211,25 @@ impl X86Emitter {
         writeln!(self.out, ".text").unwrap();
         writeln!(self.out).unwrap();
 
+        let entry_name: Option<String> = module
+            .functions
+            .iter()
+            .find(|f| f.name == "cxw::test_runner::main")
+            .or_else(|| {
+                module
+                    .functions
+                    .iter()
+                    .find(|f| f.name.ends_with("::main") || f.name == "main")
+            })
+            .map(|f| f.name.clone());
+
         for func in &module.functions {
             if func.is_gpu_kernel {
                 writeln!(self.out, "# GPU kernel @{} skipped on CPU-only backend", func.name).unwrap();
                 continue;
             }
-            self.emit_function(func);
+            let is_entry = entry_name.as_deref() == Some(func.name.as_str());
+            self.emit_function(func, is_entry);
         }
 
         if !self.strings.is_empty() {
@@ -238,9 +251,8 @@ impl X86Emitter {
         }
     }
 
-    fn emit_function(&mut self, func: &IrFunction) {
+    fn emit_function(&mut self, func: &IrFunction, is_entry: bool) {
         let sym = mangle_symbol(&func.name);
-        let is_entry = func.name.ends_with("::main") || func.name == "main";
         if is_entry {
             self.has_main = true;
             writeln!(self.out, ".global cxw_main").unwrap();
