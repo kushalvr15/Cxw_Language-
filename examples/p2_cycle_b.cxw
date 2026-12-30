@@ -1,0 +1,6 @@
+unit p2.cycle.b
+
+use p2.cycle.a
+
+pub op pong() -> i64
+    give 2

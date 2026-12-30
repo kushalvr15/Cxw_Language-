@@ -8,7 +8,7 @@ CXW is an independent, strongly typed, indentation-aware, general-purpose and AI
 - **Rust 2021 is bootstrap-only**: used exclusively to build the initial compiler infrastructure with zero external crates in Phases 1–3. Generated CXW applications will never require a Rust, Python, Node.js, or JVM runtime.
 - **Honest status tracking**: components are only marked implemented or verified once backed by real code and passing tests.
 
-## Current Status — Phase 1 (Language Foundation)
+## Current Status — Phase 2 Complete (Semantic Compiler)
 
 | Component | Crate / Path | Status |
 | --- | --- | --- |
@@ -17,8 +17,11 @@ CXW is an independent, strongly typed, indentation-aware, general-purpose and AI
 | Lexer & Indentation Processor | `compiler/lexer` | VERIFIED |
 | AST & Deterministic Dump | `compiler/ast` | VERIFIED |
 | Recursive-Descent + Pratt Parser | `compiler/parser` | VERIFIED |
-| CLI (`check`, `inspect`, `doctor`) | `tools/cli` | VERIFIED |
-| Phases 2–8 (Semantics, IR, Native Backend, Stdlib, Interop, GPU, Self-Hosting) | — | NOT STARTED |
+| Resolver & Module Graph | `compiler/resolver` | VERIFIED |
+| Static Type Checker & Generics | `compiler/types` | VERIFIED |
+| Effect & Capability Checker | `compiler/effects` | VERIFIED |
+| CLI (`check`, `inspect tokens\|ast\|types`, `doctor`) | `tools/cli` | VERIFIED |
+| Phases 3–8 (Memory/IR, Native Backend, Stdlib, Interop, GPU, Self-Hosting) | — | NOT STARTED |
 
 ## Build & Test
 
@@ -27,9 +30,9 @@ CXW is an independent, strongly typed, indentation-aware, general-purpose and AI
 cargo build
 cargo test
 cargo run --bin cxw -- doctor
-cargo run --bin cxw -- check examples/hello.cxw
-cargo run --bin cxw -- inspect tokens examples/hello.cxw
-cargo run --bin cxw -- inspect ast examples/hello.cxw
+cargo run --bin cxw -- check examples/p2_math.cxw examples/p2_main.cxw
+cargo run --bin cxw -- inspect types examples/p2_math.cxw examples/p2_main.cxw
+cargo run --bin cxw -- check --syntax-only examples/showcase.cxw
 ```
 
 ### Windows PowerShell
@@ -37,9 +40,9 @@ cargo run --bin cxw -- inspect ast examples/hello.cxw
 cargo build
 cargo test
 cargo run --bin cxw -- doctor
-cargo run --bin cxw -- check examples\hello.cxw
-cargo run --bin cxw -- inspect tokens examples\hello.cxw
-cargo run --bin cxw -- inspect ast examples\hello.cxw
+cargo run --bin cxw -- check examples\p2_math.cxw examples\p2_main.cxw
+cargo run --bin cxw -- inspect types examples\p2_math.cxw examples\p2_main.cxw
+cargo run --bin cxw -- check --syntax-only examples\showcase.cxw
 ```
 
 > **Platform Verification Note**: Windows 11 x86-64 (PowerShell) is the primary design target. Current live CI/development verification executes on `x86_64-unknown-linux-gnu`; Windows native execution and hardware GPU execution will be verified once tested on those targets.

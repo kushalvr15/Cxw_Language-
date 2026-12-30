@@ -1,0 +1,34 @@
+unit p2.main
+
+use p2.math
+
+cap Printable
+    op format(ref self) -> text
+
+choice Status
+    Ok(code: i32)
+    Err(msg: text)
+
+grant Printable for Status
+    op format(ref self) -> text
+        match self
+            case Status.Ok(code) -> "ok:{code}"
+            case Status.Err(msg) -> "err:{msg}"
+
+op identity[T](value: T) -> T
+    give value
+
+op read_sensor() -> i64 with io.Read
+    give 99
+
+op main() -> i32 with io.Read
+    bind v: i64 = math.add_i64(10, 20)
+    bind id_val = identity[i64](v)
+    bind pt: math.Vec2[f64] = math.Vec2(x: 1.5, y: 2.5)
+    bind narrowed: i32 = id_val as i32
+    var total: i32 = narrowed
+    total += 1
+    bind s = read_sensor()
+    when s > 0 and pt.x > 0.0
+        give total
+    give 0

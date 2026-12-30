@@ -5,7 +5,7 @@ Status values: `NOT STARTED`, `DESIGNED`, `IN PROGRESS`, `IMPLEMENTED`, `TESTED`
 | Phase | Title | Status | Notes |
 | ---: | --- | --- | --- |
 | 1 | Language Foundation (spec, grammar, diagnostics, lexer, AST, parser, basic CLI) | `VERIFIED` | Verified on `x86_64-unknown-linux-gnu` (17/17 tests pass, 0 warnings, 0 external crates, 0 Python) |
-| 2 | Semantic Compiler (resolver, modules, types, generics, effects/capabilities) | `NOT STARTED` | Awaits Phase 1 completion & review |
+| 2 | Semantic Compiler (resolver, modules, types, generics, effects/capabilities) | `VERIFIED` | Verified on `x86_64-unknown-linux-gnu` (25/25 workspace tests pass, 0 warnings, 0 external crates, 0 Python) |
 | 3 | Memory & IR (hybrid model, ownership/escape, arenas, leases, `.cxw.ir`, optimizer) | `NOT STARTED` | — |
 | 4 | Native Backend & Runtime (executable codegen, linker, modular OS-abstracted runtime) | `NOT STARTED` | Backend decision gate: zero-dep asm vs. Cranelift |
 | 5 | Standard Library & Developer Ecosystem (`std/*`, concurrency, `cxw.toml`, `fmt`, `test`) | `NOT STARTED` | — |

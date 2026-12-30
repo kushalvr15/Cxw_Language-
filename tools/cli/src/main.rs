@@ -1,13 +1,16 @@
-//! CXW Compiler & Toolchain CLI (Phase 1 — Language Foundation).
+//! CXW Compiler & Toolchain CLI (Phase 2 — Semantic Compiler).
 
-use cxw_diagnostics::SourceMap;
+use cxw_diagnostics::{DiagnosticBag, SourceMap};
+use cxw_effects::check_effects;
 use cxw_parser::parse_source;
+use cxw_resolver::{resolve_modules, ModuleInput};
+use cxw_types::check_types;
 use std::env;
 use std::fs;
 use std::path::Path;
 use std::process::{Command, ExitCode};
 
-const CXW_VERSION: &str = "0.1.0-phase1";
+const CXW_VERSION: &str = "0.2.0-phase2";
 
 fn main() -> ExitCode {
     let args: Vec<String> = env::args().skip(1).collect();
@@ -41,7 +44,7 @@ fn main() -> ExitCode {
 
 fn not_yet_implemented(cmd: &str, phase: &str) -> ExitCode {
     eprintln!(
-        "error: 'cxw {}' is not yet implemented (scheduled for {}).\nRun 'cxw help' to see commands active in Phase 1.",
+        "error: 'cxw {}' is not yet implemented (scheduled for {}).\nRun 'cxw help' to see commands active in Phase 2.",
         cmd, phase
     );
     ExitCode::from(2)
@@ -53,13 +56,15 @@ fn print_help() {
 CXW Compiler & Toolchain v{CXW_VERSION}
 Independent, universal, AI-oriented programming language (zero-Python foundation).
 
-ACTIVE COMMANDS (Phase 1):
-  cxw check <file.cxw> [--diagnostics=json]
-      Lex and parse a CXW source file and report diagnostics.
+ACTIVE COMMANDS (Phases 1-2):
+  cxw check <file.cxw...> [--syntax-only] [--diagnostics=json]
+      Lex, parse, resolve modules, type-check, and verify effects/capabilities.
   cxw inspect tokens <file.cxw>
       Print the tokenized stream with line and column positions.
   cxw inspect ast <file.cxw> [--diagnostics=json]
       Print the deterministic AST dump for a CXW source file.
+  cxw inspect types <file.cxw...> [--diagnostics=json]
+      Print resolved signatures, shapes, choices, and generic specializations.
   cxw doctor
       Inspect host OS/architecture, native toolchain, and zero-Python policy.
   cxw version
@@ -68,6 +73,7 @@ ACTIVE COMMANDS (Phase 1):
       Show this help message.
 
 PLANNED COMMANDS (not yet implemented):
+  Phase 3: inspect ir
   Phase 4: build, run, compile
   Phase 5: new, test, fmt, clean
   Phase 6: bind, add, import, convert, verify"
@@ -79,57 +85,92 @@ fn load_file(path_str: &str) -> Result<String, String> {
 }
 
 fn cmd_check(args: &[String]) -> ExitCode {
-    let mut file_path: Option<&str> = None;
+    let mut files: Vec<&str> = Vec::new();
     let mut json_mode = false;
+    let mut syntax_only = false;
 
     for arg in args {
         if arg == "--diagnostics=json" || arg == "--json" {
             json_mode = true;
-        } else if file_path.is_none() {
-            file_path = Some(arg.as_str());
-        } else {
-            eprintln!("error: unexpected argument '{}'", arg);
+        } else if arg == "--syntax-only" {
+            syntax_only = true;
+        } else if arg.starts_with('-') {
+            eprintln!("error: unknown flag '{}'", arg);
             return ExitCode::from(2);
+        } else {
+            files.push(arg.as_str());
         }
     }
 
-    let Some(path) = file_path else {
-        eprintln!("error: missing source file path\nusage: cxw check <file.cxw> [--diagnostics=json]");
+    if files.is_empty() {
+        eprintln!("error: missing source file path\nusage: cxw check <file.cxw...> [--syntax-only] [--diagnostics=json]");
         return ExitCode::from(2);
-    };
-
-    let content = match load_file(path) {
-        Ok(c) => c,
-        Err(msg) => {
-            eprintln!("error: {}", msg);
-            return ExitCode::from(1);
-        }
-    };
+    }
 
     let mut sources = SourceMap::new();
-    let src_id = sources.add(path, content);
-    let src_text = sources.get(src_id).content.clone();
-    let out = parse_source(src_id, &src_text);
+    let mut all_diags = DiagnosticBag::new();
+    let mut module_inputs = Vec::new();
+    let mut total_tokens = 0usize;
+    let mut total_items = 0usize;
+
+    for &path in &files {
+        let content = match load_file(path) {
+            Ok(c) => c,
+            Err(msg) => {
+                eprintln!("error: {}", msg);
+                return ExitCode::from(1);
+            }
+        };
+        let src_id = sources.add(path, content);
+        let src_text = sources.get(src_id).content.clone();
+        let parsed = parse_source(src_id, &src_text);
+        total_tokens += parsed.tokens.len();
+        total_items += parsed.program.items.len();
+        all_diags.extend(parsed.diagnostics);
+        module_inputs.push(ModuleInput {
+            fallback_name: path.to_string(),
+            program: parsed.program,
+        });
+    }
+
+    let mut spec_count = 0usize;
+    if !syntax_only && !all_diags.has_errors() {
+        let resolved = resolve_modules(module_inputs);
+        all_diags.extend(resolved.diagnostics.clone());
+        let types = check_types(&resolved);
+        spec_count = types.specializations.len();
+        all_diags.extend(types.diagnostics.clone());
+        let effects = check_effects(&resolved, &types);
+        all_diags.extend(effects.diagnostics);
+    }
 
     if json_mode {
-        println!("{}", out.diagnostics.render_all_json(&sources));
-    } else if !out.diagnostics.is_empty() {
-        eprint!("{}", out.diagnostics.render_all_human(&sources));
+        println!("{}", all_diags.render_all_json(&sources));
+    } else if !all_diags.is_empty() {
+        eprint!("{}", all_diags.render_all_human(&sources));
         eprintln!(
             "summary: {} error(s), {} warning(s)",
-            out.diagnostics.error_count(),
-            out.diagnostics.warning_count()
+            all_diags.error_count(),
+            all_diags.warning_count()
+        );
+    } else if syntax_only {
+        println!(
+            "ok (syntax-only): {} file(s), {} token(s), {} top-level item(s)",
+            files.len(),
+            total_tokens,
+            total_items
         );
     } else {
         println!(
-            "ok: {} ({} token(s), {} top-level item(s))",
-            path,
-            out.tokens.len(),
-            out.program.items.len()
+            "ok: {} file(s), {} token(s), {} top-level item(s), {} generic specialization(s)",
+            files.len(),
+            total_tokens,
+            total_items,
+            spec_count
         );
     }
 
-    if out.diagnostics.has_errors() {
+    if all_diags.has_errors() {
         ExitCode::from(1)
     } else {
         ExitCode::SUCCESS
@@ -138,29 +179,40 @@ fn cmd_check(args: &[String]) -> ExitCode {
 
 fn cmd_inspect(args: &[String]) -> ExitCode {
     if args.len() < 2 {
-        eprintln!("error: usage: cxw inspect <tokens|ast> <file.cxw> [--diagnostics=json]");
+        eprintln!("error: usage: cxw inspect <tokens|ast|types> <file.cxw...> [--diagnostics=json]");
         return ExitCode::from(2);
     }
 
     let mode = args[0].as_str();
-    let path = args[1].as_str();
-    let json_mode = args.iter().skip(2).any(|a| a == "--diagnostics=json" || a == "--json");
-
-    let content = match load_file(path) {
-        Ok(c) => c,
-        Err(msg) => {
-            eprintln!("error: {}", msg);
-            return ExitCode::from(1);
+    let mut files: Vec<&str> = Vec::new();
+    let mut json_mode = false;
+    for arg in &args[1..] {
+        if arg == "--diagnostics=json" || arg == "--json" {
+            json_mode = true;
+        } else {
+            files.push(arg.as_str());
         }
-    };
+    }
 
-    let mut sources = SourceMap::new();
-    let src_id = sources.add(path, content);
-    let src_text = sources.get(src_id).content.clone();
-    let file = sources.get(src_id);
+    if files.is_empty() {
+        eprintln!("error: missing source file path");
+        return ExitCode::from(2);
+    }
 
     match mode {
         "tokens" => {
+            let path = files[0];
+            let content = match load_file(path) {
+                Ok(c) => c,
+                Err(msg) => {
+                    eprintln!("error: {}", msg);
+                    return ExitCode::from(1);
+                }
+            };
+            let mut sources = SourceMap::new();
+            let src_id = sources.add(path, content);
+            let src_text = sources.get(src_id).content.clone();
+            let file = sources.get(src_id);
             let out = cxw_lexer::lex(src_id, &src_text);
             for tok in &out.tokens {
                 let lc = file.line_col(tok.span.start);
@@ -173,13 +225,20 @@ fn cmd_inspect(args: &[String]) -> ExitCode {
                     eprint!("{}", out.diagnostics.render_all_human(&sources));
                 }
             }
-            if out.diagnostics.has_errors() {
-                ExitCode::from(1)
-            } else {
-                ExitCode::SUCCESS
-            }
+            if out.diagnostics.has_errors() { ExitCode::from(1) } else { ExitCode::SUCCESS }
         }
         "ast" => {
+            let path = files[0];
+            let content = match load_file(path) {
+                Ok(c) => c,
+                Err(msg) => {
+                    eprintln!("error: {}", msg);
+                    return ExitCode::from(1);
+                }
+            };
+            let mut sources = SourceMap::new();
+            let src_id = sources.add(path, content);
+            let src_text = sources.get(src_id).content.clone();
             let out = parse_source(src_id, &src_text);
             print!("{}", out.program.dump());
             if !out.diagnostics.is_empty() {
@@ -189,15 +248,49 @@ fn cmd_inspect(args: &[String]) -> ExitCode {
                     eprint!("{}", out.diagnostics.render_all_human(&sources));
                 }
             }
-            if out.diagnostics.has_errors() {
-                ExitCode::from(1)
-            } else {
-                ExitCode::SUCCESS
+            if out.diagnostics.has_errors() { ExitCode::from(1) } else { ExitCode::SUCCESS }
+        }
+        "types" => {
+            let mut sources = SourceMap::new();
+            let mut all_diags = DiagnosticBag::new();
+            let mut inputs = Vec::new();
+            for &path in &files {
+                let content = match load_file(path) {
+                    Ok(c) => c,
+                    Err(msg) => {
+                        eprintln!("error: {}", msg);
+                        return ExitCode::from(1);
+                    }
+                };
+                let src_id = sources.add(path, content);
+                let src_text = sources.get(src_id).content.clone();
+                let parsed = parse_source(src_id, &src_text);
+                all_diags.extend(parsed.diagnostics);
+                inputs.push(ModuleInput {
+                    fallback_name: path.to_string(),
+                    program: parsed.program,
+                });
             }
+            let resolved = resolve_modules(inputs);
+            all_diags.extend(resolved.diagnostics.clone());
+            let types = check_types(&resolved);
+            all_diags.extend(types.diagnostics.clone());
+            let effects = check_effects(&resolved, &types);
+            all_diags.extend(effects.diagnostics);
+
+            print!("{}", types.dump_summary());
+            if !all_diags.is_empty() {
+                if json_mode {
+                    eprintln!("{}", all_diags.render_all_json(&sources));
+                } else {
+                    eprint!("{}", all_diags.render_all_human(&sources));
+                }
+            }
+            if all_diags.has_errors() { ExitCode::from(1) } else { ExitCode::SUCCESS }
         }
         "ir" => not_yet_implemented("inspect ir", "Phase 3"),
         other => {
-            eprintln!("error: unknown inspect mode '{}' (expected 'tokens', 'ast', or 'ir')", other);
+            eprintln!("error: unknown inspect mode '{}' (expected 'tokens', 'ast', 'types', or 'ir')", other);
             ExitCode::from(2)
         }
     }
@@ -256,7 +349,6 @@ fn cmd_doctor() -> ExitCode {
     println!("nvidia-smi (GPU)   : {}", probe_tool("nvidia-smi", "--version"));
     println!("git                : {}", probe_tool("git", "--version"));
 
-    // Zero-Python repository policy check (scans cwd if Cargo.toml exists).
     let cwd = env::current_dir().unwrap_or_else(|_| Path::new(".").to_path_buf());
     let mut py_files = Vec::new();
     scan_for_python_files(&cwd, &mut py_files);

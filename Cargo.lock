@@ -15,13 +15,27 @@ version = "0.1.0"
 dependencies = [
  "cxw-ast",
  "cxw-diagnostics",
+ "cxw-effects",
  "cxw-lexer",
  "cxw-parser",
+ "cxw-resolver",
+ "cxw-types",
 ]
 
 [[package]]
 name = "cxw-diagnostics"
 version = "0.1.0"
+
+[[package]]
+name = "cxw-effects"
+version = "0.1.0"
+dependencies = [
+ "cxw-ast",
+ "cxw-diagnostics",
+ "cxw-parser",
+ "cxw-resolver",
+ "cxw-types",
+]
 
 [[package]]
 name = "cxw-lexer"
@@ -37,4 +51,21 @@ dependencies = [
  "cxw-ast",
  "cxw-diagnostics",
  "cxw-lexer",
+]
+
+[[package]]
+name = "cxw-resolver"
+version = "0.1.0"
+dependencies = [
+ "cxw-ast",
+ "cxw-diagnostics",
+]
+
+[[package]]
+name = "cxw-types"
+version = "0.1.0"
+dependencies = [
+ "cxw-ast",
+ "cxw-diagnostics",
+ "cxw-resolver",
 ]

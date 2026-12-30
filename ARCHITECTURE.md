@@ -33,8 +33,12 @@ DiagnosticBag (Human & JSON rendering)
 - `compiler/parser` (`cxw-parser`): Full grammar coverage with Pratt precedence climbing, named call arguments, error recovery, and structured diagnostics.
 - `tools/cli` (`cxw-cli` → `cxw`): `check`, `inspect tokens|ast`, `doctor`, `version`, `help`.
 
-## Planned Stages (Phases 2–8)
-- **Phase 2**: Name/module resolver, static type checker, inference, generics, effects & capabilities.
+### Phase 2 — Semantic Compiler (Implemented)
+- `compiler/resolver` (`cxw-resolver`): multi-module graph (`BTreeMap`), `use` imports & aliases, `pub` visibility checks (`E0304`), missing module checks (`E0306`), 3-color DFS circular dependency detection (`E0305`), local/module/generic scopes (`E0301`–`E0303`).
+- `compiler/types` (`cxw-types`): canonical `Ty` representation, local inference, strict no-implicit-conversion checks (`E0402`), explicit cast validation (`E0406`), mutability checks (`E0407`), result/`fail`/`?` checks (`E0409`), match exhaustiveness (`E0408`), generic field/method substitution & specialization tracking (`Specialization`).
+- `compiler/effects` (`cxw-effects`): effect propagation (`E0501`), `extern` `unsafe_abi` boundary enforcement (`E0501`), `async`/`await` legality (`E0502`), and `cap`/`grant` method conformance (`E0503`–`E0504`).
+
+## Planned Stages (Phases 3–8)
 - **Phase 3**: 7-category hybrid memory model, ownership/borrow/escape analysis, arenas, leases, deterministic `.cxw.ir` three-address SSA-compatible IR & optimizer.
 - **Phase 4**: Native backend, linker, modular OS-abstracted runtime.
 - **Phase 5**: Native standard library, concurrency runtime, `cxw.toml` package manager, `fmt`, `test`.

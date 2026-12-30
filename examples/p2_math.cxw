@@ -1,0 +1,11 @@
+unit p2.math
+
+pub shape Vec2[T]
+    pub x: T
+    pub y: T
+
+pub op add_i64(a: i64, b: i64) -> i64
+    give a + b
+
+op internal_secret() -> i64
+    give 42

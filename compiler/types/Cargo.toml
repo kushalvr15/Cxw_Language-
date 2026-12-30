@@ -1,0 +1,10 @@
+[package]
+name = "cxw-types"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+cxw-diagnostics = { path = "../diagnostics" }
+cxw-ast = { path = "../ast" }
+cxw-resolver = { path = "../resolver" }

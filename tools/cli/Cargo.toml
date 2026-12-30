@@ -13,3 +13,6 @@ cxw-diagnostics = { path = "../../compiler/diagnostics" }
 cxw-lexer = { path = "../../compiler/lexer" }
 cxw-ast = { path = "../../compiler/ast" }
 cxw-parser = { path = "../../compiler/parser" }
+cxw-resolver = { path = "../../compiler/resolver" }
+cxw-types = { path = "../../compiler/types" }
+cxw-effects = { path = "../../compiler/effects" }

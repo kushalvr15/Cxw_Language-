@@ -1,0 +1,14 @@
+[package]
+name = "cxw-effects"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+cxw-diagnostics = { path = "../diagnostics" }
+cxw-ast = { path = "../ast" }
+cxw-resolver = { path = "../resolver" }
+cxw-types = { path = "../types" }
+
+[dev-dependencies]
+cxw-parser = { path = "../parser" }
