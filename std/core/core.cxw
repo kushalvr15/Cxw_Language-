@@ -1,6 +1,10 @@
+-- CXW Standard Library — Core Primitives & Utilities (std.core)
+-- Zero libc, zero Python, zero external dependencies.
+-- Integer arithmetic helpers, bit utilities, safe division/modulo, range checks,
+-- monotonic swap/order helpers, and standard library version metadata.
 unit std.core
 
-pub const CXW_STD_VERSION: text = "0.5.0"
+pub const CXW_STD_VERSION: text = "0.9.0"
 
 pub op min_i64(a: i64, b: i64) -> i64
     when a < b
@@ -33,3 +37,53 @@ pub op clamp_i64(x: i64, lo: i64, hi: i64) -> i64
 
 pub op is_even(x: i64) -> bool
     give (x % 2) == 0
+
+pub op is_odd(x: i64) -> bool
+    give (x % 2) != 0
+
+pub op in_range_i64(x: i64, lo: i64, hi_excl: i64) -> bool
+    give x >= lo and x < hi_excl
+
+pub op saturating_sub_u64(a: i64, b: i64) -> i64
+    when b >= a
+        give 0
+    give a - b
+
+pub op div_ceil_i64(num: i64, denom: i64) -> i64
+    when denom <= 0 or num <= 0
+        give 0
+    give (num + denom - 1) / denom
+
+pub op is_pow2(x: i64) -> bool
+    give x > 0 and (x & (x - 1)) == 0
+
+pub op next_pow2(x: i64) -> i64
+    when x <= 1
+        give 1
+    var p: i64 = 1
+    loop while p < x and p < 4611686018427387904
+        p = p << 1
+    give p
+
+pub op popcount_u64(x: i64) -> i64
+    var v: i64 = x
+    var count: i64 = 0
+    var i: i64 = 0
+    loop while i < 64
+        when (v & 1) != 0
+            count += 1
+        v = v >> 1
+        i += 1
+    give count
+
+pub op bit_has(mask: i64, flag: i64) -> bool
+    give (mask & flag) == flag
+
+pub op bit_set(mask: i64, flag: i64) -> i64
+    give mask | flag
+
+pub op bit_clear(mask: i64, flag: i64) -> i64
+    give mask & (~flag)
+
+pub op bit_toggle(mask: i64, flag: i64) -> i64
+    give mask ^ flag

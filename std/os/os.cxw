@@ -1,3 +1,6 @@
+-- CXW Standard Library — OS Capability & Target Helpers (std.os)
+-- Zero libc, zero Python, zero external dependencies.
+-- Exit codes, capability-based permission bitmasks, and platform IDs.
 unit std.os
 
 pub const EXIT_OK: i32 = 0
@@ -8,6 +11,15 @@ pub const PERM_WRITE: i64 = 2
 pub const PERM_EXEC: i64 = 4
 pub const PERM_NET: i64 = 8
 pub const PERM_GPU: i64 = 16
+pub const PERM_FS_CREATE: i64 = 32
+pub const PERM_ENV: i64 = 64
+
+pub const PLATFORM_LINUX: i64 = 0
+pub const PLATFORM_WINDOWS: i64 = 1
+pub const PLATFORM_ANDROID: i64 = 2
+pub const PLATFORM_IOS: i64 = 3
+pub const PLATFORM_MACOS: i64 = 4
+pub const PLATFORM_WASM: i64 = 5
 
 pub op has_perm(mask: i64, flag: i64) -> bool
     give (mask & flag) == flag
@@ -17,3 +29,12 @@ pub op grant_perm(mask: i64, flag: i64) -> i64
 
 pub op revoke_perm(mask: i64, flag: i64) -> i64
     give mask & (~flag)
+
+pub op is_sandbox_safe(mask: i64) -> bool
+    give has_perm(mask, PERM_EXEC) == false and has_perm(mask, PERM_WRITE) == false
+
+pub op is_mobile_platform(pid: i64) -> bool
+    give pid == PLATFORM_ANDROID or pid == PLATFORM_IOS
+
+pub op is_desktop_platform(pid: i64) -> bool
+    give pid == PLATFORM_LINUX or pid == PLATFORM_WINDOWS or pid == PLATFORM_MACOS

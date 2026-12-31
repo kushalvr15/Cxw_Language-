@@ -1,13 +1,29 @@
+-- CXW Standard Library — Data Framing, Hashing & Alignment (std.data)
+-- Zero libc, zero Python, zero external dependencies.
+-- Codec identifiers, FNV-1a streaming hash (single-byte & buffer), CRC-like mix,
+-- frame sizing, and power-of-two alignment helpers.
 unit std.data
 
 pub const CODEC_RAW: i64 = 0
 pub const CODEC_JSON: i64 = 1
 pub const CODEC_XML: i64 = 2
 pub const CODEC_LZ4: i64 = 3
+pub const CODEC_BIN_CXW: i64 = 4
+
+pub op fnv1a_basis() -> i64
+    give -3750763034362895579
 
 pub op fnv1a_step(hash: i64, byte_val: i64) -> i64
     bind xored: i64 = hash ^ (byte_val & 255)
     give xored * 1099511628211
+
+pub op fnv1a_bytes(ptr: i64, len: i64) -> i64
+    var h: i64 = fnv1a_basis()
+    var i: i64 = 0
+    loop while i < len
+        h = fnv1a_step(h, rt_load_u8(ptr, i))
+        i += 1
+    give h
 
 pub op frame_size(payload_len: i64, header_len: i64) -> i64
     when payload_len < 0 or header_len < 0
@@ -26,3 +42,16 @@ pub op align_up(offset: i64, align: i64) -> i64
     when rem == 0
         give offset
     give offset + (align - rem)
+
+pub op read_u32_le(ptr: i64, off: i64) -> i64
+    bind b0: i64 = rt_load_u8(ptr, off + 0)
+    bind b1: i64 = rt_load_u8(ptr, off + 1)
+    bind b2: i64 = rt_load_u8(ptr, off + 2)
+    bind b3: i64 = rt_load_u8(ptr, off + 3)
+    give b0 | (b1 << 8) | (b2 << 16) | (b3 << 24)
+
+pub op write_u32_le(ptr: i64, off: i64, val: i64) -> ()
+    rt_store_u8(ptr, off + 0, val & 255)
+    rt_store_u8(ptr, off + 1, (val >> 8) & 255)
+    rt_store_u8(ptr, off + 2, (val >> 16) & 255)
+    rt_store_u8(ptr, off + 3, (val >> 24) & 255)

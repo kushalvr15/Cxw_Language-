@@ -1,17 +1,38 @@
+-- CXW Standard Library — Task Scheduling & Concurrency Primitives (std.concurrency)
+-- Zero libc, zero Python, zero external dependencies.
+-- Task lifecycle states, work-stealing chunk partitioning, bounded exponential backoff,
+-- ring-buffer channel fullness/drain helpers, and rate-limiter token bucket math.
 unit std.concurrency
 
 pub const TASK_PENDING: i64 = 0
 pub const TASK_RUNNING: i64 = 1
 pub const TASK_DONE: i64 = 2
 pub const TASK_FAILED: i64 = 3
+pub const TASK_CANCELLED: i64 = 4
 
 pub op is_terminal_state(state: i64) -> bool
-    give state == TASK_DONE or state == TASK_FAILED
+    give state == TASK_DONE or state == TASK_FAILED or state == TASK_CANCELLED
 
 pub op chunk_count(total_items: i64, workers: i64) -> i64
     when total_items <= 0 or workers <= 0
         give 0
     give (total_items + workers - 1) / workers
+
+pub op worker_slice_start(total_items: i64, workers: i64, worker_id: i64) -> i64
+    when worker_id <= 0 or workers <= 0 or total_items <= 0
+        give 0
+    bind start: i64 = worker_id * chunk_count(total_items, workers)
+    when start > total_items
+        give total_items
+    give start
+
+pub op worker_slice_end(total_items: i64, workers: i64, worker_id: i64) -> i64
+    when worker_id < 0 or workers <= 0 or total_items <= 0
+        give 0
+    bind finish: i64 = (worker_id + 1) * chunk_count(total_items, workers)
+    when finish > total_items
+        give total_items
+    give finish
 
 pub op backoff_delay(attempt: i64, base_ms: i64, max_ms: i64) -> i64
     var delay: i64 = base_ms
@@ -25,3 +46,11 @@ pub op backoff_delay(attempt: i64, base_ms: i64, max_ms: i64) -> i64
 
 pub op channel_is_full(count: i64, capacity: i64) -> bool
     give capacity > 0 and count >= capacity
+
+pub op channel_is_empty(count: i64) -> bool
+    give count <= 0
+
+pub op channel_free_slots(count: i64, capacity: i64) -> i64
+    when capacity <= count
+        give 0
+    give capacity - count

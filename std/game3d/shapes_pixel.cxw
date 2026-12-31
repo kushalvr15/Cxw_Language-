@@ -1,0 +1,1052 @@
+-- CXW 3D Game Engine — Complex Shapes, Curves & Pixel-Level Editable Renderer (std.game3d.shapes_pixel)
+-- Zero libc, zero Python, zero external dependencies.
+-- Provides:
+--   * Exact 2D & 3D analytical SDF shapes: Pentagon, Hexagon, Octagon, general N-gon, Star,
+--     Equilateral Triangle, Circle, Rounded Box, Capsule, Ring, Heart, Arc, Cylinder,
+--     Rounded Cylinder, Sphere, Semi-Sphere (Hemisphere), Spear/Lance, Semi-Spear (Tapered Spire),
+--     Cone, Torus, Ellipsoid, Pyramid, and 3D Bézier Swept Tubes.
+--   * Line-to-Curve Engines: quadratic & cubic Bézier curves (2D/3D), Catmull-Rom splines,
+--     1-call straight-line-to-curve bowing, exact curve distance, and arc-length estimation.
+--   * Boolean CSG: union, subtract, intersect, and smooth-blend variants (k > 0).
+--   * Pixel-Level Editable Shape Canvas (RGBA8 + per-pixel f64 sculpt height + undo buffer):
+--     edit any individual pixel, sculpt height/alpha with soft radial brushes, rasterize any
+--     complex shape or curve directly into editable pixels with SDF anti-aliasing, smooth with
+--     Gaussian passes, sample bilinearly, and render with Sobel normals + Blinn-Phong + rim PBR!
+unit std.game3d.shapes_pixel
+
+use std.game3d.math3d
+use std.game3d.texture
+
+-- ── Internal Math Helpers ─────────────────────────────────────────────────────
+
+op len2(x: f64, y: f64) -> f64
+    give math3d.sqrt_f64(x * x + y * y)
+
+op len3(x: f64, y: f64, z: f64) -> f64
+    give math3d.sqrt_f64(x * x + y * y + z * z)
+
+op dot2(ax: f64, ay: f64, bx: f64, by: f64) -> f64
+    give ax * bx + ay * by
+
+op clamp_i64(v: i64, lo: i64, hi: i64) -> i64
+    when v < lo
+        give lo
+    else when v > hi
+        give hi
+    give v
+
+op smooth_cov(dist: f64, feather: f64) -> f64
+    bind f: f64 = math3d.max_f64(0.25, feather)
+    give 1.0 - math3d.smoothstep(-f, f, dist)
+
+-- ── Boolean CSG Operators (Exact & Smooth) ────────────────────────────────────
+
+pub op csg_union(d1: f64, d2: f64) -> f64
+    give math3d.min_f64(d1, d2)
+
+pub op csg_subtract(d1: f64, d2: f64) -> f64
+    give math3d.max_f64(d1, -d2)
+
+pub op csg_intersect(d1: f64, d2: f64) -> f64
+    give math3d.max_f64(d1, d2)
+
+pub op csg_smooth_union(d1: f64, d2: f64, k: f64) -> f64
+    when k <= 0.0001
+        give csg_union(d1, d2)
+    bind h: f64 = math3d.clamp_f64(0.5 + 0.5 * (d2 - d1) / k, 0.0, 1.0)
+    give math3d.lerp(d2, d1, h) - k * h * (1.0 - h)
+
+pub op csg_smooth_subtract(d1: f64, d2: f64, k: f64) -> f64
+    when k <= 0.0001
+        give csg_subtract(d1, d2)
+    bind h: f64 = math3d.clamp_f64(0.5 - 0.5 * (d1 + d2) / k, 0.0, 1.0)
+    give math3d.lerp(d1, -d2, h) + k * h * (1.0 - h)
+
+pub op csg_smooth_intersect(d1: f64, d2: f64, k: f64) -> f64
+    when k <= 0.0001
+        give csg_intersect(d1, d2)
+    bind h: f64 = math3d.clamp_f64(0.5 - 0.5 * (d2 - d1) / k, 0.0, 1.0)
+    give math3d.lerp(d2, d1, h) + k * h * (1.0 - h)
+
+-- ── 2D Complex Shape SDFs (negative inside, 0 on boundary, positive outside) ──
+
+pub op sdf2d_circle(px: f64, py: f64, r: f64) -> f64
+    give len2(px, py) - r
+
+pub op sdf2d_ring(px: f64, py: f64, r: f64, half_thick: f64) -> f64
+    give math3d.abs_f64(len2(px, py) - r) - half_thick
+
+pub op sdf2d_rounded_box(px: f64, py: f64, hx: f64, hy: f64, corner_r: f64) -> f64
+    bind cr: f64 = math3d.min_f64(corner_r, math3d.min_f64(hx, hy))
+    bind qx: f64 = math3d.abs_f64(px) - (hx - cr)
+    bind qy: f64 = math3d.abs_f64(py) - (hy - cr)
+    bind out_d: f64 = len2(math3d.max_f64(qx, 0.0), math3d.max_f64(qy, 0.0))
+    bind in_d: f64 = math3d.min_f64(math3d.max_f64(qx, qy), 0.0)
+    give out_d + in_d - cr
+
+pub op sdf2d_capsule(px: f64, py: f64, ax: f64, ay: f64, bx: f64, by: f64, r: f64) -> f64
+    bind pax: f64 = px - ax
+    bind pay: f64 = py - ay
+    bind bax: f64 = bx - ax
+    bind bay: f64 = by - ay
+    bind denom: f64 = math3d.max_f64(0.000001, dot2(bax, bay, bax, bay))
+    bind h: f64 = math3d.clamp_f64(dot2(pax, pay, bax, bay) / denom, 0.0, 1.0)
+    give len2(pax - bax * h, pay - bay * h) - r
+
+pub op sdf2d_triangle_eq(px: f64, py: f64, r: f64) -> f64
+    bind k: f64 = 1.7320508075688772
+    var qx: f64 = math3d.abs_f64(px) - r
+    var qy: f64 = py + r / k
+    when qx + k * qy > 0.0
+        bind nx: f64 = (qx - k * qy) * 0.5
+        bind ny: f64 = (-k * qx - qy) * 0.5
+        qx = nx
+        qy = ny
+    qx = qx - math3d.clamp_f64(qx, -2.0 * r, 0.0)
+    give -len2(qx, qy) * math3d.sign_f64(qy)
+
+-- Exact regular N-gon SDF (sides >= 3: 3=triangle, 5=pentagon, 6=hexagon, 8=octagon, ...)
+-- `r` is the apothem (center-to-edge distance) so faces align predictably.
+pub op sdf2d_ngon(px: f64, py: f64, r: f64, sides: i64) -> f64
+    var n: i64 = sides
+    when n < 3
+        n = 3
+    bind nf: f64 = n as f64
+    bind an: f64 = math3d.pi() / nf
+    bind en: f64 = math3d.tau() / nf
+    -- Fold angle into [-an, an] sector
+    bind a: f64 = math3d.atan2_f64(px, py)
+    bind sector: f64 = math3d.floor_f64((a + an) / en) * en
+    bind local_a: f64 = a - sector
+    bind d_rad: f64 = len2(px, py)
+    bind ux: f64 = math3d.sin_f64(local_a) * d_rad
+    bind uy: f64 = math3d.cos_f64(local_a) * d_rad
+    bind edge_half: f64 = r * math3d.tan_f64(an)
+    bind dy: f64 = uy - r
+    bind dx: f64 = math3d.abs_f64(ux) - edge_half
+    when dy <= 0.0 and dx <= 0.0
+        give math3d.max_f64(dy, -len2(math3d.max_f64(dx, 0.0), dy))
+    give len2(math3d.max_f64(dx, 0.0), math3d.max_f64(dy, 0.0))
+
+pub op sdf2d_pentagon(px: f64, py: f64, r: f64) -> f64
+    -- Exact Inigo Quilez pentagon SDF (flat bottom, apex up)
+    bind kx: f64 = 0.809016994
+    bind ky: f64 = 0.587785252
+    bind kz: f64 = 0.726542528
+    var qx: f64 = math3d.abs_f64(px)
+    var qy: f64 = -py
+    bind d1: f64 = math3d.min_f64(-kx * qx + ky * qy, 0.0)
+    qx = qx - 2.0 * d1 * (-kx)
+    qy = qy - 2.0 * d1 * ky
+    bind d2: f64 = math3d.min_f64(kx * qx + ky * qy, 0.0)
+    qx = qx - 2.0 * d2 * kx
+    qy = qy - 2.0 * d2 * ky
+    qx = qx - math3d.clamp_f64(qx, -r * kz, r * kz)
+    qy = qy - r
+    give len2(qx, qy) * math3d.sign_f64(qy)
+
+pub op sdf2d_hexagon(px: f64, py: f64, r: f64) -> f64
+    -- Exact Inigo Quilez hexagon SDF
+    bind kx: f64 = -0.866025404
+    bind ky: f64 = 0.5
+    bind kz: f64 = 0.577350269
+    var qx: f64 = math3d.abs_f64(px)
+    var qy: f64 = math3d.abs_f64(py)
+    bind d: f64 = math3d.min_f64(kx * qx + ky * qy, 0.0)
+    qx = qx - 2.0 * d * kx
+    qy = qy - 2.0 * d * ky
+    qx = qx - math3d.clamp_f64(qx, -kz * r, kz * r)
+    qy = qy - r
+    give len2(qx, qy) * math3d.sign_f64(qy)
+
+pub op sdf2d_octagon(px: f64, py: f64, r: f64) -> f64
+    -- Exact Inigo Quilez octagon SDF
+    bind kx: f64 = -0.9238795325
+    bind ky: f64 = 0.3826834323
+    bind kz: f64 = 0.4142135623
+    var qx: f64 = math3d.abs_f64(px)
+    var qy: f64 = math3d.abs_f64(py)
+    bind d1: f64 = math3d.min_f64(kx * qx + ky * qy, 0.0)
+    qx = qx - 2.0 * d1 * kx
+    qy = qy - 2.0 * d1 * ky
+    bind d2: f64 = math3d.min_f64(-kx * qx + ky * qy, 0.0)
+    qx = qx - 2.0 * d2 * (-kx)
+    qy = qy - 2.0 * d2 * ky
+    qx = qx - math3d.clamp_f64(qx, -kz * r, kz * r)
+    qy = qy - r
+    give len2(qx, qy) * math3d.sign_f64(qy)
+
+-- N-pointed Star SDF (points >= 3, inner_ratio in (0.1, 0.95))
+pub op sdf2d_star(px: f64, py: f64, outer_r: f64, inner_ratio: f64, points: i64) -> f64
+    var n: i64 = points
+    when n < 3
+        n = 3
+    bind ir: f64 = math3d.clamp_f64(inner_ratio, 0.1, 0.95)
+    bind inner_r: f64 = outer_r * ir
+    bind an: f64 = math3d.pi() / (n as f64)
+    bind sector_w: f64 = 2.0 * an
+    bind a: f64 = math3d.atan2_f64(px, py)
+    bind folded: f64 = math3d.abs_f64(a - math3d.floor_f64((a + an) / sector_w) * sector_w)
+    bind rad: f64 = len2(px, py)
+    bind p_x: f64 = math3d.sin_f64(folded) * rad
+    bind p_y: f64 = math3d.cos_f64(folded) * rad
+    -- Segment from outer tip (0, outer_r) to inner valley (sin(an)*inner_r, cos(an)*inner_r)
+    bind bx: f64 = math3d.sin_f64(an) * inner_r
+    bind by: f64 = math3d.cos_f64(an) * inner_r
+    bind ex: f64 = bx
+    bind ey: f64 = by - outer_r
+    bind qx: f64 = p_x
+    bind qy: f64 = p_y - outer_r
+    bind denom: f64 = math3d.max_f64(0.000001, ex * ex + ey * ey)
+    bind t: f64 = math3d.clamp_f64((qx * ex + qy * ey) / denom, 0.0, 1.0)
+    bind dx: f64 = qx - ex * t
+    bind dy: f64 = qy - ey * t
+    bind dist: f64 = len2(dx, dy)
+    -- Cross product sign determines inside vs outside
+    bind cross: f64 = ex * qy - ey * qx
+    when cross < 0.0
+        give -dist
+    give dist
+
+pub op sdf2d_arc(px: f64, py: f64, radius: f64, half_aperture_rad: f64, half_thick: f64) -> f64
+    bind ax: f64 = math3d.abs_f64(px)
+    bind sc_x: f64 = math3d.sin_f64(half_aperture_rad)
+    bind sc_y: f64 = math3d.cos_f64(half_aperture_rad)
+    when sc_y * ax > sc_x * py
+        give len2(ax - sc_x * radius, py - sc_y * radius) - half_thick
+    give math3d.abs_f64(len2(ax, py) - radius) - half_thick
+
+pub op sdf2d_heart(px: f64, py: f64, scale: f64) -> f64
+    bind s: f64 = math3d.max_f64(0.001, scale)
+    bind ax: f64 = math3d.abs_f64(px) / s
+    bind qy: f64 = py / s + 0.5
+    when qy + ax > 1.0
+        give (len2(ax - 0.25, qy - 0.75) - 0.35355339) * s
+    bind d1: f64 = dot2(ax, qy - 1.0, ax, qy - 1.0)
+    bind m: f64 = 0.5 * math3d.max_f64(ax + qy, 0.0)
+    bind d2: f64 = dot2(ax - m, qy - m, ax - m, qy - m)
+    give math3d.sqrt_f64(math3d.min_f64(d1, d2)) * math3d.sign_f64(ax - qy) * s
+
+-- ── Line-to-Curve Engines (2D & 3D Bézier, Catmull-Rom, Line Bending) ─────────
+
+pub op bezier2_eval_into(p0x: f64, p0y: f64, p1x: f64, p1y: f64, p2x: f64, p2y: f64, t: f64, out_xy: i64) -> ()
+    bind u: f64 = 1.0 - t
+    bind b0: f64 = u * u
+    bind b1: f64 = 2.0 * u * t
+    bind b2: f64 = t * t
+    rt_store_f64(out_xy, 0, b0 * p0x + b1 * p1x + b2 * p2x)
+    rt_store_f64(out_xy, 1, b0 * p0y + b1 * p1y + b2 * p2y)
+
+pub op bezier3_eval_into(p0x: f64, p0y: f64, p1x: f64, p1y: f64, p2x: f64, p2y: f64, p3x: f64, p3y: f64, t: f64, out_xy: i64) -> ()
+    bind u: f64 = 1.0 - t
+    bind u2: f64 = u * u
+    bind t2: f64 = t * t
+    bind b0: f64 = u2 * u
+    bind b1: f64 = 3.0 * u2 * t
+    bind b2: f64 = 3.0 * u * t2
+    bind b3: f64 = t2 * t
+    rt_store_f64(out_xy, 0, b0 * p0x + b1 * p1x + b2 * p2x + b3 * p3x)
+    rt_store_f64(out_xy, 1, b0 * p0y + b1 * p1y + b2 * p2y + b3 * p3y)
+
+pub op bezier3_eval_3d_into(p0: i64, p1: i64, p2: i64, p3: i64, t: f64, out_xyz: i64) -> ()
+    bind u: f64 = 1.0 - t
+    bind u2: f64 = u * u
+    bind t2: f64 = t * t
+    bind b0: f64 = u2 * u
+    bind b1: f64 = 3.0 * u2 * t
+    bind b2: f64 = 3.0 * u * t2
+    bind b3: f64 = t2 * t
+    var i: i64 = 0
+    loop while i < 3
+        bind v: f64 = b0 * rt_load_f64(p0, i) + b1 * rt_load_f64(p1, i) + b2 * rt_load_f64(p2, i) + b3 * rt_load_f64(p3, i)
+        rt_store_f64(out_xyz, i, v)
+        i += 1
+
+-- Catmull-Rom spline passing smoothly through p1 -> p2 with tangent guides p0, p3
+pub op catmull_rom_eval_into(p0x: f64, p0y: f64, p1x: f64, p1y: f64, p2x: f64, p2y: f64, p3x: f64, p3y: f64, t: f64, out_xy: i64) -> ()
+    bind t2: f64 = t * t
+    bind t3: f64 = t2 * t
+    bind cx: f64 = 0.5 * ((2.0 * p1x) + (-p0x + p2x) * t + (2.0 * p0x - 5.0 * p1x + 4.0 * p2x - p3x) * t2 + (-p0x + 3.0 * p1x - 3.0 * p2x + p3x) * t3)
+    bind cy: f64 = 0.5 * ((2.0 * p1y) + (-p0y + p2y) * t + (2.0 * p0y - 5.0 * p1y + 4.0 * p2y - p3y) * t2 + (-p0y + 3.0 * p1y - 3.0 * p2y + p3y) * t3)
+    rt_store_f64(out_xy, 0, cx)
+    rt_store_f64(out_xy, 1, cy)
+
+-- Converts any straight line segment (A -> B) into a bowed curve control point perpendicular to AB.
+-- `bend = 0.0` is a straight line; positive/negative values bend smoothly left/right!
+pub op line_to_curve_control_into(ax: f64, ay: f64, bx: f64, by: f64, bend: f64, out_ctrl: i64) -> ()
+    bind mx: f64 = (ax + bx) * 0.5
+    bind my: f64 = (ay + by) * 0.5
+    bind dx: f64 = bx - ax
+    bind dy: f64 = by - ay
+    bind l: f64 = math3d.max_f64(0.000001, len2(dx, dy))
+    bind nx: f64 = -dy / l
+    bind ny: f64 = dx / l
+    rt_store_f64(out_ctrl, 0, mx + nx * bend)
+    rt_store_f64(out_ctrl, 1, my + ny * bend)
+
+pub op curve_bend_line_eval_into(ax: f64, ay: f64, bx: f64, by: f64, bend: f64, t: f64, out_xy: i64) -> ()
+    bind dx: f64 = bx - ax
+    bind dy: f64 = by - ay
+    bind l: f64 = math3d.max_f64(0.000001, len2(dx, dy))
+    bind cx: f64 = (ax + bx) * 0.5 + (-dy / l) * bend
+    bind cy: f64 = (ay + by) * 0.5 + (dx / l) * bend
+    bezier2_eval_into(ax, ay, cx, cy, bx, by, t, out_xy)
+
+pub op sdf2d_quad_bezier(px: f64, py: f64, p0x: f64, p0y: f64, p1x: f64, p1y: f64, p2x: f64, p2y: f64, segments: i64) -> f64
+    var segs: i64 = segments
+    when segs < 4
+        segs = 4
+    var best_d: f64 = 1000000000.0
+    var ax: f64 = p0x
+    var ay: f64 = p0y
+    var i: i64 = 1
+    loop while i <= segs
+        bind t: f64 = (i as f64) / (segs as f64)
+        bind u: f64 = 1.0 - t
+        bind bx: f64 = u * u * p0x + 2.0 * u * t * p1x + t * t * p2x
+        bind by: f64 = u * u * p0y + 2.0 * u * t * p1y + t * t * p2y
+        bind d: f64 = sdf2d_capsule(px, py, ax, ay, bx, by, 0.0)
+        when d < best_d
+            best_d = d
+        ax = bx
+        ay = by
+        i += 1
+    give best_d
+
+pub op sdf2d_cubic_bezier(px: f64, py: f64, p0x: f64, p0y: f64, p1x: f64, p1y: f64, p2x: f64, p2y: f64, p3x: f64, p3y: f64, segments: i64) -> f64
+    var segs: i64 = segments
+    when segs < 4
+        segs = 4
+    var best_d: f64 = 1000000000.0
+    var ax: f64 = p0x
+    var ay: f64 = p0y
+    var i: i64 = 1
+    loop while i <= segs
+        bind t: f64 = (i as f64) / (segs as f64)
+        bind u: f64 = 1.0 - t
+        bind u2: f64 = u * u
+        bind t2: f64 = t * t
+        bind b0: f64 = u2 * u
+        bind b1: f64 = 3.0 * u2 * t
+        bind b2: f64 = 3.0 * u * t2
+        bind b3: f64 = t2 * t
+        bind bx: f64 = b0 * p0x + b1 * p1x + b2 * p2x + b3 * p3x
+        bind by: f64 = b0 * p0y + b1 * p1y + b2 * p2y + b3 * p3y
+        bind d: f64 = sdf2d_capsule(px, py, ax, ay, bx, by, 0.0)
+        when d < best_d
+            best_d = d
+        ax = bx
+        ay = by
+        i += 1
+    give best_d
+
+pub op bezier3_arc_length(p0x: f64, p0y: f64, p1x: f64, p1y: f64, p2x: f64, p2y: f64, p3x: f64, p3y: f64, segments: i64) -> f64
+    var segs: i64 = segments
+    when segs < 4
+        segs = 4
+    var total: f64 = 0.0
+    var ax: f64 = p0x
+    var ay: f64 = p0y
+    var i: i64 = 1
+    loop while i <= segs
+        bind t: f64 = (i as f64) / (segs as f64)
+        bind u: f64 = 1.0 - t
+        bind u2: f64 = u * u
+        bind t2: f64 = t * t
+        bind bx: f64 = u2 * u * p0x + 3.0 * u2 * t * p1x + 3.0 * u * t2 * p2x + t2 * t * p3x
+        bind by: f64 = u2 * u * p0y + 3.0 * u2 * t * p1y + 3.0 * u * t2 * p2y + t2 * t * p3y
+        total += len2(bx - ax, by - ay)
+        ax = bx
+        ay = by
+        i += 1
+    give total
+
+-- ── 3D Complex Shape SDFs ─────────────────────────────────────────────────────
+
+pub op sdf3d_sphere(px: f64, py: f64, pz: f64, r: f64) -> f64
+    give len3(px, py, pz) - r
+
+-- Solid flat-bottom hemisphere (semi-sphere) sitting on y = 0 plane
+pub op sdf3d_hemisphere(px: f64, py: f64, pz: f64, r: f64) -> f64
+    give math3d.max_f64(len3(px, py, pz) - r, -py)
+
+pub op sdf3d_cylinder(px: f64, py: f64, pz: f64, r: f64, half_h: f64) -> f64
+    bind dr: f64 = len2(px, pz) - r
+    bind dy: f64 = math3d.abs_f64(py) - half_h
+    give math3d.min_f64(math3d.max_f64(dr, dy), 0.0) + len2(math3d.max_f64(dr, 0.0), math3d.max_f64(dy, 0.0))
+
+pub op sdf3d_rounded_cylinder(px: f64, py: f64, pz: f64, r: f64, bevel: f64, half_h: f64) -> f64
+    bind b: f64 = math3d.min_f64(bevel, math3d.min_f64(r, half_h))
+    give sdf3d_cylinder(px, py, pz, r - b, half_h - b) - b
+
+pub op sdf3d_pentagon_prism(px: f64, py: f64, pz: f64, r: f64, half_h: f64) -> f64
+    bind d2: f64 = sdf2d_pentagon(px, pz, r)
+    bind dy: f64 = math3d.abs_f64(py) - half_h
+    give math3d.min_f64(math3d.max_f64(d2, dy), 0.0) + len2(math3d.max_f64(d2, 0.0), math3d.max_f64(dy, 0.0))
+
+pub op sdf3d_hexagon_prism(px: f64, py: f64, pz: f64, r: f64, half_h: f64) -> f64
+    bind d2: f64 = sdf2d_hexagon(px, pz, r)
+    bind dy: f64 = math3d.abs_f64(py) - half_h
+    give math3d.min_f64(math3d.max_f64(d2, dy), 0.0) + len2(math3d.max_f64(d2, 0.0), math3d.max_f64(dy, 0.0))
+
+pub op sdf3d_octagon_prism(px: f64, py: f64, pz: f64, r: f64, half_h: f64) -> f64
+    bind d2: f64 = sdf2d_octagon(px, pz, r)
+    bind dy: f64 = math3d.abs_f64(py) - half_h
+    give math3d.min_f64(math3d.max_f64(d2, dy), 0.0) + len2(math3d.max_f64(d2, 0.0), math3d.max_f64(dy, 0.0))
+
+pub op sdf3d_ngon_prism(px: f64, py: f64, pz: f64, r: f64, half_h: f64, sides: i64) -> f64
+    bind d2: f64 = sdf2d_ngon(px, pz, r, sides)
+    bind dy: f64 = math3d.abs_f64(py) - half_h
+    give math3d.min_f64(math3d.max_f64(d2, dy), 0.0) + len2(math3d.max_f64(d2, 0.0), math3d.max_f64(dy, 0.0))
+
+pub op sdf3d_star_prism(px: f64, py: f64, pz: f64, outer_r: f64, inner_ratio: f64, points: i64, half_h: f64) -> f64
+    bind d2: f64 = sdf2d_star(px, pz, outer_r, inner_ratio, points)
+    bind dy: f64 = math3d.abs_f64(py) - half_h
+    give math3d.min_f64(math3d.max_f64(d2, dy), 0.0) + len2(math3d.max_f64(d2, 0.0), math3d.max_f64(dy, 0.0))
+
+pub op sdf3d_cone(px: f64, py: f64, pz: f64, base_r: f64, height: f64) -> f64
+    bind h: f64 = math3d.max_f64(0.001, height)
+    bind r_xz: f64 = len2(px, pz)
+    bind slope_l: f64 = len2(base_r, h)
+    bind nx: f64 = h / slope_l
+    bind ny: f64 = base_r / slope_l
+    bind d_side: f64 = nx * r_xz + ny * (py - h)
+    bind d_bot: f64 = -py
+    give math3d.max_f64(d_side, d_bot)
+
+-- Sculpted 3D Spear / Lance (shaft + guard collar + tapered spearhead blade along +Y)
+pub op sdf3d_spear(px: f64, py: f64, pz: f64, shaft_r: f64, shaft_len: f64, head_r: f64, head_len: f64) -> f64
+    bind d_shaft: f64 = sdf3d_cylinder(px, py - shaft_len * 0.5, pz, shaft_r, shaft_len * 0.5)
+    bind d_collar: f64 = sdf3d_rounded_cylinder(px, py - shaft_len, pz, shaft_r * 1.6, shaft_r * 0.25, shaft_r * 0.6)
+    bind d_head: f64 = sdf3d_cone(px, py - shaft_len, pz, head_r, head_len)
+    give csg_smooth_union(csg_union(d_shaft, d_collar), d_head, shaft_r * 0.25)
+
+-- Sculpted Semi-Spear / Tapered Spire / Nose-Cone (flat base at y = 0, sharp tip at y = length)
+pub op sdf3d_semi_spear(px: f64, py: f64, pz: f64, base_r: f64, length: f64) -> f64
+    bind h: f64 = math3d.max_f64(0.001, length)
+    bind t: f64 = math3d.clamp_f64(py / h, 0.0, 1.0)
+    -- Ogive aerodynamic curve (like a spear tip / rocket nose cone)
+    bind profile_r: f64 = base_r * math3d.sqrt_f64(math3d.max_f64(0.0, 1.0 - t * t))
+    bind d_rad: f64 = len2(px, pz) - profile_r
+    bind d_cap: f64 = math3d.max_f64(-py, py - h)
+    give math3d.max_f64(d_rad, d_cap)
+
+pub op sdf3d_capsule(px: f64, py: f64, pz: f64, ax: f64, ay: f64, az: f64, bx: f64, by: f64, bz: f64, r: f64) -> f64
+    bind pax: f64 = px - ax
+    bind pay: f64 = py - ay
+    bind paz: f64 = pz - az
+    bind bax: f64 = bx - ax
+    bind bay: f64 = by - ay
+    bind baz: f64 = bz - az
+    bind denom: f64 = math3d.max_f64(0.000001, bax * bax + bay * bay + baz * baz)
+    bind h: f64 = math3d.clamp_f64((pax * bax + pay * bay + paz * baz) / denom, 0.0, 1.0)
+    give len3(pax - bax * h, pay - bay * h, paz - baz * h) - r
+
+pub op sdf3d_torus(px: f64, py: f64, pz: f64, major_r: f64, minor_r: f64) -> f64
+    give len2(len2(px, pz) - major_r, py) - minor_r
+
+pub op sdf3d_ellipsoid(px: f64, py: f64, pz: f64, rx: f64, ry: f64, rz: f64) -> f64
+    bind x0: f64 = px / math3d.max_f64(0.001, rx)
+    bind y0: f64 = py / math3d.max_f64(0.001, ry)
+    bind z0: f64 = pz / math3d.max_f64(0.001, rz)
+    bind k0: f64 = len3(x0, y0, z0)
+    bind x1: f64 = px / math3d.max_f64(0.001, rx * rx)
+    bind y1: f64 = py / math3d.max_f64(0.001, ry * ry)
+    bind z1: f64 = pz / math3d.max_f64(0.001, rz * rz)
+    bind k1: f64 = math3d.max_f64(0.0001, len3(x1, y1, z1))
+    give k0 * (k0 - 1.0) / k1
+
+pub op sdf3d_pyramid(px: f64, py: f64, pz: f64, base_half: f64, height: f64) -> f64
+    bind ax: f64 = math3d.abs_f64(px)
+    bind az: f64 = math3d.abs_f64(pz)
+    bind h: f64 = math3d.max_f64(0.001, height)
+    bind t: f64 = math3d.clamp_f64(py / h, 0.0, 1.0)
+    bind w: f64 = base_half * (1.0 - t)
+    bind d_side: f64 = math3d.max_f64(ax - w, az - w)
+    bind d_y: f64 = math3d.max_f64(-py, py - h)
+    give math3d.max_f64(d_side, d_y)
+
+-- Sweeps a smooth 3D circular tube along a cubic Bézier curve (cables, exhaust pipes, arches)
+pub op sdf3d_tube_along_bezier3(px: f64, py: f64, pz: f64, p0: i64, p1: i64, p2: i64, p3: i64, radius: f64, segments: i64) -> f64
+    var segs: i64 = segments
+    when segs < 4
+        segs = 4
+    var best_d: f64 = 1000000000.0
+    var ax: f64 = rt_load_f64(p0, 0)
+    var ay: f64 = rt_load_f64(p0, 1)
+    var az: f64 = rt_load_f64(p0, 2)
+    bind pt: i64 = rt_heap_alloc(24)
+    var i: i64 = 1
+    loop while i <= segs
+        bind t: f64 = (i as f64) / (segs as f64)
+        bezier3_eval_3d_into(p0, p1, p2, p3, t, pt)
+        bind bx: f64 = rt_load_f64(pt, 0)
+        bind by: f64 = rt_load_f64(pt, 1)
+        bind bz: f64 = rt_load_f64(pt, 2)
+        bind d: f64 = sdf3d_capsule(px, py, pz, ax, ay, az, bx, by, bz, radius)
+        when d < best_d
+            best_d = d
+        ax = bx
+        ay = by
+        az = bz
+        i += 1
+    rt_heap_free(pt)
+    give best_d
+
+-- ── Pixel-Level Editable Shape Canvas (RGBA8 + f64 Height + Undo Snapshot) ────
+-- Header layout (6 x i64 = 48 bytes):
+--   [0] width  [1] height  [2] rgba_ptr (w*h*4 u8)
+--   [3] height_ptr (w*h*8 f64)  [4] dirty_flag  [5] undo_ptr (w*h*4 u8 or 0)
+
+pub op px_new(width: i64, height: i64) -> i64
+    var w: i64 = width
+    var h: i64 = height
+    when w < 1
+        w = 1
+    when h < 1
+        h = 1
+    bind c: i64 = rt_heap_alloc(48)
+    bind rgba: i64 = rt_heap_alloc(w * h * 4)
+    bind hmap: i64 = rt_heap_alloc(w * h * 8)
+    rt_store_i64(c, 0, w)
+    rt_store_i64(c, 1, h)
+    rt_store_i64(c, 2, rgba)
+    rt_store_i64(c, 3, hmap)
+    rt_store_i64(c, 4, 1)
+    rt_store_i64(c, 5, 0)
+    px_clear(c, 0, 0, 0, 0)
+    give c
+
+pub op px_free(c: i64) -> ()
+    bind undo: i64 = rt_load_i64(c, 5)
+    when undo != 0
+        rt_heap_free(undo)
+    rt_heap_free(rt_load_i64(c, 3))
+    rt_heap_free(rt_load_i64(c, 2))
+    rt_heap_free(c)
+
+pub op px_width(c: i64) -> i64
+    give rt_load_i64(c, 0)
+
+pub op px_height(c: i64) -> i64
+    give rt_load_i64(c, 1)
+
+pub op px_clear(c: i64, r: i64, g: i64, b: i64, a: i64) -> ()
+    bind w: i64 = rt_load_i64(c, 0)
+    bind h: i64 = rt_load_i64(c, 1)
+    bind rgba: i64 = rt_load_i64(c, 2)
+    bind hmap: i64 = rt_load_i64(c, 3)
+    bind total: i64 = w * h
+    bind rc: i64 = texture.clamp_u8(r)
+    bind gc: i64 = texture.clamp_u8(g)
+    bind bc: i64 = texture.clamp_u8(b)
+    bind ac: i64 = texture.clamp_u8(a)
+    var i: i64 = 0
+    loop while i < total
+        bind off: i64 = i * 4
+        rt_store_u8(rgba, off + 0, rc)
+        rt_store_u8(rgba, off + 1, gc)
+        rt_store_u8(rgba, off + 2, bc)
+        rt_store_u8(rgba, off + 3, ac)
+        rt_store_f64(hmap, i, 0.0)
+        i += 1
+    rt_store_i64(c, 4, 1)
+
+pub op px_save_undo(c: i64) -> ()
+    bind w: i64 = rt_load_i64(c, 0)
+    bind h: i64 = rt_load_i64(c, 1)
+    bind bytes: i64 = w * h * 4
+    var undo: i64 = rt_load_i64(c, 5)
+    when undo == 0
+        undo = rt_heap_alloc(bytes)
+        rt_store_i64(c, 5, undo)
+    bind rgba: i64 = rt_load_i64(c, 2)
+    var i: i64 = 0
+    loop while i < bytes
+        rt_store_u8(undo, i, rt_load_u8(rgba, i))
+        i += 1
+
+pub op px_undo(c: i64) -> bool
+    bind undo: i64 = rt_load_i64(c, 5)
+    when undo == 0
+        give false
+    bind bytes: i64 = rt_load_i64(c, 0) * rt_load_i64(c, 1) * 4
+    bind rgba: i64 = rt_load_i64(c, 2)
+    var i: i64 = 0
+    loop while i < bytes
+        rt_store_u8(rgba, i, rt_load_u8(undo, i))
+        i += 1
+    rt_store_i64(c, 4, 1)
+    give true
+
+pub op px_set(c: i64, x: i64, y: i64, r: i64, g: i64, b: i64, a: i64) -> ()
+    bind w: i64 = rt_load_i64(c, 0)
+    bind h: i64 = rt_load_i64(c, 1)
+    when x < 0 or x >= w or y < 0 or y >= h
+        give
+    bind rgba: i64 = rt_load_i64(c, 2)
+    bind off: i64 = (y * w + x) * 4
+    rt_store_u8(rgba, off + 0, texture.clamp_u8(r))
+    rt_store_u8(rgba, off + 1, texture.clamp_u8(g))
+    rt_store_u8(rgba, off + 2, texture.clamp_u8(b))
+    rt_store_u8(rgba, off + 3, texture.clamp_u8(a))
+    rt_store_i64(c, 4, 1)
+
+pub op px_get_ch(c: i64, x: i64, y: i64, ch: i64) -> i64
+    bind w: i64 = rt_load_i64(c, 0)
+    bind h: i64 = rt_load_i64(c, 1)
+    bind cx: i64 = clamp_i64(x, 0, w - 1)
+    bind cy: i64 = clamp_i64(y, 0, h - 1)
+    bind rgba: i64 = rt_load_i64(c, 2)
+    give rt_load_u8(rgba, (cy * w + cx) * 4 + ch)
+
+pub op px_get_rgba(c: i64, x: i64, y: i64) -> i64
+    give texture.pack_rgba(px_get_ch(c, x, y, 0), px_get_ch(c, x, y, 1), px_get_ch(c, x, y, 2), px_get_ch(c, x, y, 3))
+
+pub op px_set_height(c: i64, x: i64, y: i64, height_val: f64) -> ()
+    bind w: i64 = rt_load_i64(c, 0)
+    bind h: i64 = rt_load_i64(c, 1)
+    when x < 0 or x >= w or y < 0 or y >= h
+        give
+    rt_store_f64(rt_load_i64(c, 3), y * w + x, height_val)
+    rt_store_i64(c, 4, 1)
+
+pub op px_get_height(c: i64, x: i64, y: i64) -> f64
+    bind w: i64 = rt_load_i64(c, 0)
+    bind h: i64 = rt_load_i64(c, 1)
+    bind cx: i64 = clamp_i64(x, 0, w - 1)
+    bind cy: i64 = clamp_i64(y, 0, h - 1)
+    give rt_load_f64(rt_load_i64(c, 3), cy * w + cx)
+
+-- Porter-Duff source-over smooth alpha blending for any single pixel
+pub op px_blend(c: i64, x: i64, y: i64, r: f64, g: f64, b: f64, alpha: f64) -> ()
+    bind w: i64 = rt_load_i64(c, 0)
+    bind h: i64 = rt_load_i64(c, 1)
+    when x < 0 or x >= w or y < 0 or y >= h
+        give
+    bind sa: f64 = math3d.saturate(alpha)
+    when sa <= 0.0005
+        give
+    bind rgba: i64 = rt_load_i64(c, 2)
+    bind off: i64 = (y * w + x) * 4
+    bind dr: f64 = rt_load_u8(rgba, off + 0) as f64
+    bind dg: f64 = rt_load_u8(rgba, off + 1) as f64
+    bind db: f64 = rt_load_u8(rgba, off + 2) as f64
+    bind da: f64 = (rt_load_u8(rgba, off + 3) as f64) / 255.0
+    bind out_a: f64 = sa + da * (1.0 - sa)
+    when out_a <= 0.0005
+        give
+    bind inv_oa: f64 = 1.0 / out_a
+    bind or_c: f64 = (r * sa + dr * da * (1.0 - sa)) * inv_oa
+    bind og_c: f64 = (g * sa + dg * da * (1.0 - sa)) * inv_oa
+    bind ob_c: f64 = (b * sa + db * da * (1.0 - sa)) * inv_oa
+    rt_store_u8(rgba, off + 0, texture.clamp_u8(or_c as i64))
+    rt_store_u8(rgba, off + 1, texture.clamp_u8(og_c as i64))
+    rt_store_u8(rgba, off + 2, texture.clamp_u8(ob_c as i64))
+    rt_store_u8(rgba, off + 3, texture.clamp_u8((out_a * 255.0) as i64))
+    rt_store_i64(c, 4, 1)
+
+pub op px_erase(c: i64, x: i64, y: i64, strength: f64) -> ()
+    bind w: i64 = rt_load_i64(c, 0)
+    bind h: i64 = rt_load_i64(c, 1)
+    when x < 0 or x >= w or y < 0 or y >= h
+        give
+    bind keep: f64 = 1.0 - math3d.saturate(strength)
+    bind rgba: i64 = rt_load_i64(c, 2)
+    bind off: i64 = (y * w + x) * 4
+    bind na: i64 = ((rt_load_u8(rgba, off + 3) as f64) * keep) as i64
+    rt_store_u8(rgba, off + 3, texture.clamp_u8(na))
+    bind hmap: i64 = rt_load_i64(c, 3)
+    bind idx: i64 = y * w + x
+    rt_store_f64(hmap, idx, rt_load_f64(hmap, idx) * keep)
+    rt_store_i64(c, 4, 1)
+
+-- Smooth bilinear sample of any RGBA channel (u, v in [0, 1]) for zero-jaggies scaling
+pub op px_sample_bilinear_ch(c: i64, u: f64, v: f64, ch: i64) -> f64
+    bind wf: f64 = (rt_load_i64(c, 0) - 1) as f64
+    bind hf: f64 = (rt_load_i64(c, 1) - 1) as f64
+    bind fx: f64 = math3d.saturate(u) * wf
+    bind fy: f64 = math3d.saturate(v) * hf
+    bind x0: i64 = math3d.floor_f64(fx) as i64
+    bind y0: i64 = math3d.floor_f64(fy) as i64
+    bind tx: f64 = fx - (x0 as f64)
+    bind ty: f64 = fy - (y0 as f64)
+    bind c00: f64 = px_get_ch(c, x0, y0, ch) as f64
+    bind c10: f64 = px_get_ch(c, x0 + 1, y0, ch) as f64
+    bind c01: f64 = px_get_ch(c, x0, y0 + 1, ch) as f64
+    bind c11: f64 = px_get_ch(c, x0 + 1, y0 + 1, ch) as f64
+    give math3d.lerp(math3d.lerp(c00, c10, tx), math3d.lerp(c01, c11, tx), ty)
+
+-- Soft radial brush for pixel-level sculpting & painting
+pub op px_stamp_brush(c: i64, cx: f64, cy: f64, radius: f64, hardness: f64, r: f64, g: f64, b: f64, opacity: f64, height_delta: f64) -> ()
+    bind w: i64 = rt_load_i64(c, 0)
+    bind h: i64 = rt_load_i64(c, 1)
+    bind rad: f64 = math3d.max_f64(0.5, radius)
+    bind hard: f64 = math3d.clamp_f64(hardness, 0.0, 0.99)
+    bind x0: i64 = clamp_i64(math3d.floor_f64(cx - rad - 1.0) as i64, 0, w - 1)
+    bind x1: i64 = clamp_i64(math3d.ceil_f64(cx + rad + 1.0) as i64, 0, w - 1)
+    bind y0: i64 = clamp_i64(math3d.floor_f64(cy - rad - 1.0) as i64, 0, h - 1)
+    bind y1: i64 = clamp_i64(math3d.ceil_f64(cy + rad + 1.0) as i64, 0, h - 1)
+    var y: i64 = y0
+    loop while y <= y1
+        var x: i64 = x0
+        loop while x <= x1
+            bind d: f64 = len2((x as f64) + 0.5 - cx, (y as f64) + 0.5 - cy) / rad
+            when d <= 1.0
+                bind falloff: f64 = 1.0 - math3d.smoothstep(hard, 1.0, d)
+                bind alpha: f64 = falloff * math3d.saturate(opacity)
+                px_blend(c, x, y, r, g, b, alpha)
+                when math3d.abs_f64(height_delta) > 0.0001
+                    bind cur_h: f64 = px_get_height(c, x, y)
+                    px_set_height(c, x, y, cur_h + height_delta * falloff)
+            x += 1
+        y += 1
+
+-- ── Anti-Aliased Shape & Line-to-Curve Rasterizers into Editable Pixels ───────
+
+pub op px_draw_line_aa(c: i64, x0: f64, y0: f64, x1: f64, y1: f64, half_thick: f64, feather: f64, r: f64, g: f64, b: f64, opacity: f64) -> ()
+    bind w: i64 = rt_load_i64(c, 0)
+    bind h: i64 = rt_load_i64(c, 1)
+    bind pad: f64 = half_thick + feather + 2.0
+    bind bx0: i64 = clamp_i64(math3d.floor_f64(math3d.min_f64(x0, x1) - pad) as i64, 0, w - 1)
+    bind bx1: i64 = clamp_i64(math3d.ceil_f64(math3d.max_f64(x0, x1) + pad) as i64, 0, w - 1)
+    bind by0: i64 = clamp_i64(math3d.floor_f64(math3d.min_f64(y0, y1) - pad) as i64, 0, h - 1)
+    bind by1: i64 = clamp_i64(math3d.ceil_f64(math3d.max_f64(y0, y1) + pad) as i64, 0, h - 1)
+    var y: i64 = by0
+    loop while y <= by1
+        var x: i64 = bx0
+        loop while x <= bx1
+            bind d: f64 = sdf2d_capsule((x as f64) + 0.5, (y as f64) + 0.5, x0, y0, x1, y1, half_thick)
+            bind cov: f64 = smooth_cov(d, feather) * opacity
+            when cov > 0.002
+                px_blend(c, x, y, r, g, b, cov)
+                when cov > 0.25
+                    px_set_height(c, x, y, math3d.max_f64(px_get_height(c, x, y), cov))
+            x += 1
+        y += 1
+
+-- Converts a straight line into a silky anti-aliased bowed curve straight onto editable pixels!
+pub op px_draw_line_to_curve_aa(c: i64, x0: f64, y0: f64, x1: f64, y1: f64, bend: f64, half_thick: f64, feather: f64, r: f64, g: f64, b: f64, opacity: f64) -> ()
+    bind w: i64 = rt_load_i64(c, 0)
+    bind h: i64 = rt_load_i64(c, 1)
+    bind ctrl: i64 = rt_heap_alloc(16)
+    line_to_curve_control_into(x0, y0, x1, y1, bend, ctrl)
+    bind cx: f64 = rt_load_f64(ctrl, 0)
+    bind cy: f64 = rt_load_f64(ctrl, 1)
+    rt_heap_free(ctrl)
+    bind pad: f64 = half_thick + feather + 2.0
+    bind bx0: i64 = clamp_i64(math3d.floor_f64(math3d.min_f64(x0, math3d.min_f64(cx, x1)) - pad) as i64, 0, w - 1)
+    bind bx1: i64 = clamp_i64(math3d.ceil_f64(math3d.max_f64(x0, math3d.max_f64(cx, x1)) + pad) as i64, 0, w - 1)
+    bind by0: i64 = clamp_i64(math3d.floor_f64(math3d.min_f64(y0, math3d.min_f64(cy, y1)) - pad) as i64, 0, h - 1)
+    bind by1: i64 = clamp_i64(math3d.ceil_f64(math3d.max_f64(y0, math3d.max_f64(cy, y1)) + pad) as i64, 0, h - 1)
+    var y: i64 = by0
+    loop while y <= by1
+        var x: i64 = bx0
+        loop while x <= bx1
+            bind d: f64 = sdf2d_quad_bezier((x as f64) + 0.5, (y as f64) + 0.5, x0, y0, cx, cy, x1, y1, 20) - half_thick
+            bind cov: f64 = smooth_cov(d, feather) * opacity
+            when cov > 0.002
+                px_blend(c, x, y, r, g, b, cov)
+                when cov > 0.25
+                    px_set_height(c, x, y, math3d.max_f64(px_get_height(c, x, y), cov))
+            x += 1
+        y += 1
+
+-- Rasterizes a smooth anti-aliased regular polygon (pentagon, hexagon, octagon, any N-gon)
+-- with separate fill color, optional stroke border, and beveled sculpt height!
+pub op px_rasterize_ngon_aa(c: i64, cx: f64, cy: f64, radius: f64, sides: i64, rot_rad: f64, fill_r: f64, fill_g: f64, fill_b: f64, stroke_w: f64, stroke_r: f64, stroke_g: f64, stroke_b: f64, feather: f64) -> ()
+    bind w: i64 = rt_load_i64(c, 0)
+    bind h: i64 = rt_load_i64(c, 1)
+    bind cs: f64 = math3d.cos_f64(-rot_rad)
+    bind sn: f64 = math3d.sin_f64(-rot_rad)
+    bind bound: f64 = radius / math3d.max_f64(0.3, math3d.cos_f64(math3d.pi() / (sides as f64))) + stroke_w + feather + 2.0
+    bind bx0: i64 = clamp_i64(math3d.floor_f64(cx - bound) as i64, 0, w - 1)
+    bind bx1: i64 = clamp_i64(math3d.ceil_f64(cx + bound) as i64, 0, w - 1)
+    bind by0: i64 = clamp_i64(math3d.floor_f64(cy - bound) as i64, 0, h - 1)
+    bind by1: i64 = clamp_i64(math3d.ceil_f64(cy + bound) as i64, 0, h - 1)
+    var y: i64 = by0
+    loop while y <= by1
+        var x: i64 = bx0
+        loop while x <= bx1
+            bind lx: f64 = (x as f64) + 0.5 - cx
+            bind ly: f64 = (y as f64) + 0.5 - cy
+            bind rx: f64 = lx * cs - ly * sn
+            bind ry: f64 = lx * sn + ly * cs
+            var d: f64 = 0.0
+            when sides == 5
+                d = sdf2d_pentagon(rx, ry, radius)
+            else when sides == 6
+                d = sdf2d_hexagon(rx, ry, radius)
+            else when sides == 8
+                d = sdf2d_octagon(rx, ry, radius)
+            else
+                d = sdf2d_ngon(rx, ry, radius, sides)
+            bind fill_cov: f64 = smooth_cov(d, feather)
+            when fill_cov > 0.002
+                px_blend(c, x, y, fill_r, fill_g, fill_b, fill_cov)
+                bind bevel_h: f64 = math3d.saturate(-d / math3d.max_f64(1.0, radius * 0.35))
+                px_set_height(c, x, y, math3d.max_f64(px_get_height(c, x, y), bevel_h))
+            when stroke_w > 0.05
+                bind st_d: f64 = math3d.abs_f64(d) - stroke_w * 0.5
+                bind st_cov: f64 = smooth_cov(st_d, feather)
+                when st_cov > 0.002
+                    px_blend(c, x, y, stroke_r, stroke_g, stroke_b, st_cov)
+            x += 1
+        y += 1
+
+-- Rasterizes an anti-aliased N-pointed Star with smooth bevel height
+pub op px_rasterize_star_aa(c: i64, cx: f64, cy: f64, outer_r: f64, inner_ratio: f64, points: i64, rot_rad: f64, fill_r: f64, fill_g: f64, fill_b: f64, feather: f64) -> ()
+    bind w: i64 = rt_load_i64(c, 0)
+    bind h: i64 = rt_load_i64(c, 1)
+    bind cs: f64 = math3d.cos_f64(-rot_rad)
+    bind sn: f64 = math3d.sin_f64(-rot_rad)
+    bind bound: f64 = outer_r + feather + 2.0
+    bind bx0: i64 = clamp_i64(math3d.floor_f64(cx - bound) as i64, 0, w - 1)
+    bind bx1: i64 = clamp_i64(math3d.ceil_f64(cx + bound) as i64, 0, w - 1)
+    bind by0: i64 = clamp_i64(math3d.floor_f64(cy - bound) as i64, 0, h - 1)
+    bind by1: i64 = clamp_i64(math3d.ceil_f64(cy + bound) as i64, 0, h - 1)
+    var y: i64 = by0
+    loop while y <= by1
+        var x: i64 = bx0
+        loop while x <= bx1
+            bind lx: f64 = (x as f64) + 0.5 - cx
+            bind ly: f64 = (y as f64) + 0.5 - cy
+            bind rx: f64 = lx * cs - ly * sn
+            bind ry: f64 = lx * sn + ly * cs
+            bind d: f64 = sdf2d_star(rx, ry, outer_r, inner_ratio, points)
+            bind cov: f64 = smooth_cov(d, feather)
+            when cov > 0.002
+                px_blend(c, x, y, fill_r, fill_g, fill_b, cov)
+                bind bevel_h: f64 = math3d.saturate(-d / math3d.max_f64(1.0, outer_r * 0.25))
+                px_set_height(c, x, y, math3d.max_f64(px_get_height(c, x, y), bevel_h))
+            x += 1
+        y += 1
+
+-- Rasterizes a smooth PBR-shaded Sphere or Semi-Sphere (hemisphere) into editable pixels!
+pub op px_rasterize_sphere_shaded(c: i64, cx: f64, cy: f64, radius: f64, base_r: f64, base_g: f64, base_b: f64, lx: f64, ly: f64, lz: f64, semi_only: bool) -> ()
+    bind w: i64 = rt_load_i64(c, 0)
+    bind h: i64 = rt_load_i64(c, 1)
+    bind ll: f64 = math3d.max_f64(0.0001, len3(lx, ly, lz))
+    bind nlx: f64 = lx / ll
+    bind nly: f64 = ly / ll
+    bind nlz: f64 = lz / ll
+    bind bx0: i64 = clamp_i64(math3d.floor_f64(cx - radius - 2.0) as i64, 0, w - 1)
+    bind bx1: i64 = clamp_i64(math3d.ceil_f64(cx + radius + 2.0) as i64, 0, w - 1)
+    bind by0: i64 = clamp_i64(math3d.floor_f64(cy - radius - 2.0) as i64, 0, h - 1)
+    var by1: i64 = clamp_i64(math3d.ceil_f64(cy + radius + 2.0) as i64, 0, h - 1)
+    when semi_only
+        by1 = clamp_i64(math3d.ceil_f64(cy + 1.0) as i64, 0, h - 1)
+    var y: i64 = by0
+    loop while y <= by1
+        var x: i64 = bx0
+        loop while x <= bx1
+            bind dx: f64 = (x as f64) + 0.5 - cx
+            bind dy: f64 = (y as f64) + 0.5 - cy
+            bind dist: f64 = len2(dx, dy)
+            var d_edge: f64 = dist - radius
+            when semi_only
+                d_edge = math3d.max_f64(d_edge, dy)
+            bind cov: f64 = smooth_cov(d_edge, 1.0)
+            when cov > 0.002
+                bind nx: f64 = dx / math3d.max_f64(0.001, radius)
+                bind ny: f64 = -dy / math3d.max_f64(0.001, radius)
+                bind nz: f64 = math3d.sqrt_f64(math3d.max_f64(0.0, 1.0 - nx * nx - ny * ny))
+                bind diff: f64 = math3d.saturate(nx * nlx + ny * nly + nz * nlz)
+                bind hz: f64 = nz + nlz
+                bind hl: f64 = math3d.max_f64(0.0001, len3(nlx, nly, hz))
+                bind ndh: f64 = math3d.saturate((nx * nlx + ny * nly + nz * hz) / hl)
+                bind spec: f64 = ndh * ndh * ndh * ndh * ndh * ndh * ndh * ndh * ndh * ndh * 0.65
+                bind rim: f64 = (1.0 - nz) * (1.0 - nz) * 0.25
+                bind shade: f64 = 0.18 + 0.82 * diff
+                px_blend(c, x, y, base_r * shade + 255.0 * (spec + rim), base_g * shade + 255.0 * (spec + rim), base_b * shade + 255.0 * (spec + rim), cov)
+                px_set_height(c, x, y, math3d.max_f64(px_get_height(c, x, y), nz))
+            x += 1
+        y += 1
+
+-- Rasterizes a smooth shaded 3D Cylinder into editable pixels
+pub op px_rasterize_cylinder_shaded(c: i64, cx: f64, cy: f64, half_w: f64, half_h: f64, base_r: f64, base_g: f64, base_b: f64, lx: f64, ly: f64, lz: f64) -> ()
+    bind w: i64 = rt_load_i64(c, 0)
+    bind h: i64 = rt_load_i64(c, 1)
+    bind ll: f64 = math3d.max_f64(0.0001, len3(lx, ly, lz))
+    bind nlx: f64 = lx / ll
+    bind nly: f64 = ly / ll
+    bind nlz: f64 = lz / ll
+    bind bx0: i64 = clamp_i64(math3d.floor_f64(cx - half_w - 2.0) as i64, 0, w - 1)
+    bind bx1: i64 = clamp_i64(math3d.ceil_f64(cx + half_w + 2.0) as i64, 0, w - 1)
+    bind by0: i64 = clamp_i64(math3d.floor_f64(cy - half_h - 2.0) as i64, 0, h - 1)
+    bind by1: i64 = clamp_i64(math3d.ceil_f64(cy + half_h + 2.0) as i64, 0, h - 1)
+    var y: i64 = by0
+    loop while y <= by1
+        var x: i64 = bx0
+        loop while x <= bx1
+            bind dx: f64 = (x as f64) + 0.5 - cx
+            bind dy: f64 = (y as f64) + 0.5 - cy
+            bind d_edge: f64 = sdf2d_rounded_box(dx, dy, half_w, half_h, 1.5)
+            bind cov: f64 = smooth_cov(d_edge, 1.0)
+            when cov > 0.002
+                bind nx: f64 = math3d.clamp_f64(dx / math3d.max_f64(0.001, half_w), -1.0, 1.0)
+                bind nz: f64 = math3d.sqrt_f64(math3d.max_f64(0.0, 1.0 - nx * nx))
+                bind diff: f64 = math3d.saturate(nx * nlx + nz * nlz)
+                bind spec_t: f64 = math3d.saturate((nx * nlx + nz * (nlz + 1.0)) / math3d.max_f64(0.001, len2(nlx, nlz + 1.0)))
+                bind spec: f64 = spec_t * spec_t * spec_t * spec_t * spec_t * spec_t * 0.55
+                bind top_cap: f64 = 1.0 - math3d.smoothstep(-half_h, -half_h + 6.0, dy)
+                bind shade: f64 = 0.22 + 0.78 * diff + top_cap * 0.14 * math3d.saturate(nly + 0.5)
+                px_blend(c, x, y, base_r * shade + 255.0 * spec, base_g * shade + 255.0 * spec, base_b * shade + 255.0 * spec, cov)
+                px_set_height(c, x, y, math3d.max_f64(px_get_height(c, x, y), nz))
+            x += 1
+        y += 1
+
+-- Rasterizes a smooth shaded Spear (shaft + collar + blade) or Semi-Spear (ogive spire)
+pub op px_rasterize_spear_shaded(c: i64, cx: f64, cy: f64, total_len: f64, head_half_w: f64, shaft_r: f64, head_r: f64, head_g: f64, head_b: f64, semi_only: bool) -> ()
+    bind w: i64 = rt_load_i64(c, 0)
+    bind h: i64 = rt_load_i64(c, 1)
+    bind half_l: f64 = total_len * 0.5
+    bind bx0: i64 = clamp_i64(math3d.floor_f64(cx - head_half_w - 3.0) as i64, 0, w - 1)
+    bind bx1: i64 = clamp_i64(math3d.ceil_f64(cx + head_half_w + 3.0) as i64, 0, w - 1)
+    bind by0: i64 = clamp_i64(math3d.floor_f64(cy - half_l - 3.0) as i64, 0, h - 1)
+    bind by1: i64 = clamp_i64(math3d.ceil_f64(cy + half_l + 3.0) as i64, 0, h - 1)
+    var y: i64 = by0
+    loop while y <= by1
+        var x: i64 = bx0
+        loop while x <= bx1
+            bind dx: f64 = (x as f64) + 0.5 - cx
+            bind dy: f64 = cy - ((y as f64) + 0.5)
+            bind t: f64 = (dy + half_l) / math3d.max_f64(1.0, total_len)
+            when t >= 0.0 and t <= 1.0
+                var prof: f64 = 0.0
+                var is_blade: bool = semi_only
+                when semi_only
+                    prof = head_half_w * math3d.sqrt_f64(math3d.max_f64(0.0, 1.0 - t * t))
+                else
+                    when t < 0.62
+                        prof = shaft_r
+                    else
+                        is_blade = true
+                        bind bt: f64 = (t - 0.62) / 0.38
+                        prof = head_half_w * (1.0 - bt * bt)
+                bind d: f64 = math3d.abs_f64(dx) - prof
+                bind cov: f64 = smooth_cov(d, 0.9)
+                when cov > 0.002
+                    bind ridge: f64 = math3d.saturate(1.0 - math3d.abs_f64(dx) / math3d.max_f64(0.5, prof))
+                    bind side_shade: f64 = 0.55 + 0.45 * (1.0 - dx / math3d.max_f64(0.5, prof))
+                    bind shade: f64 = math3d.clamp_f64(side_shade * (0.65 + 0.35 * ridge), 0.25, 1.25)
+                    when is_blade
+                        px_blend(c, x, y, head_r * shade + 55.0 * ridge * ridge, head_g * shade + 55.0 * ridge * ridge, head_b * shade + 60.0 * ridge * ridge, cov)
+                    else
+                        px_blend(c, x, y, 130.0 * shade, 92.0 * shade, 56.0 * shade, cov)
+                    px_set_height(c, x, y, math3d.max_f64(px_get_height(c, x, y), ridge))
+            x += 1
+        y += 1
+
+-- ── Smoothing & Smooth PBR Output Rendering ───────────────────────────────────
+
+-- 3x3 Gaussian-weighted smoothing pass over both RGBA pixels and sculpt height map
+pub op px_smooth_blur(c: i64, passes: i64) -> ()
+    bind w: i64 = rt_load_i64(c, 0)
+    bind h: i64 = rt_load_i64(c, 1)
+    bind rgba: i64 = rt_load_i64(c, 2)
+    bind hmap: i64 = rt_load_i64(c, 3)
+    bind tmp_rgba: i64 = rt_heap_alloc(w * h * 4)
+    bind tmp_h: i64 = rt_heap_alloc(w * h * 8)
+    var p: i64 = 0
+    loop while p < passes
+        var y: i64 = 0
+        loop while y < h
+            var x: i64 = 0
+            loop while x < w
+                var sr: f64 = 0.0
+                var sg: f64 = 0.0
+                var sb: f64 = 0.0
+                var sa: f64 = 0.0
+                var sh: f64 = 0.0
+                var ky: i64 = -1
+                loop while ky <= 1
+                    var kx: i64 = -1
+                    loop while kx <= 1
+                        var kw: f64 = 1.0
+                        when kx == 0 and ky == 0
+                            kw = 4.0
+                        else when kx == 0 or ky == 0
+                            kw = 2.0
+                        sr += (px_get_ch(c, x + kx, y + ky, 0) as f64) * kw
+                        sg += (px_get_ch(c, x + kx, y + ky, 1) as f64) * kw
+                        sb += (px_get_ch(c, x + kx, y + ky, 2) as f64) * kw
+                        sa += (px_get_ch(c, x + kx, y + ky, 3) as f64) * kw
+                        sh += px_get_height(c, x + kx, y + ky) * kw
+                        kx += 1
+                    ky += 1
+                bind idx: i64 = y * w + x
+                bind off: i64 = idx * 4
+                rt_store_u8(tmp_rgba, off + 0, texture.clamp_u8((sr / 16.0) as i64))
+                rt_store_u8(tmp_rgba, off + 1, texture.clamp_u8((sg / 16.0) as i64))
+                rt_store_u8(tmp_rgba, off + 2, texture.clamp_u8((sb / 16.0) as i64))
+                rt_store_u8(tmp_rgba, off + 3, texture.clamp_u8((sa / 16.0) as i64))
+                rt_store_f64(tmp_h, idx, sh / 16.0)
+                x += 1
+            y += 1
+        var i: i64 = 0
+        loop while i < w * h
+            bind off: i64 = i * 4
+            rt_store_u8(rgba, off + 0, rt_load_u8(tmp_rgba, off + 0))
+            rt_store_u8(rgba, off + 1, rt_load_u8(tmp_rgba, off + 1))
+            rt_store_u8(rgba, off + 2, rt_load_u8(tmp_rgba, off + 2))
+            rt_store_u8(rgba, off + 3, rt_load_u8(tmp_rgba, off + 3))
+            rt_store_f64(hmap, i, rt_load_f64(tmp_h, i))
+            i += 1
+        p += 1
+    rt_heap_free(tmp_h)
+    rt_heap_free(tmp_rgba)
+    rt_store_i64(c, 4, 1)
+
+-- Smooth PBR render pass: derives Sobel surface normals from the pixel-editable height map,
+-- applies Blinn-Phong specular + Fresnel rim lighting, and writes into `std.game3d.texture`!
+pub op px_render_pbr_smooth(c: i64, out_tex: i64, lx: f64, ly: f64, lz: f64, spec_strength: f64, rim_strength: f64, bump_scale: f64) -> ()
+    bind w: i64 = rt_load_i64(c, 0)
+    bind h: i64 = rt_load_i64(c, 1)
+    bind ll: f64 = math3d.max_f64(0.0001, len3(lx, ly, lz))
+    bind nlx: f64 = lx / ll
+    bind nly: f64 = ly / ll
+    bind nlz: f64 = lz / ll
+    var y: i64 = 0
+    loop while y < h
+        var x: i64 = 0
+        loop while x < w
+            bind a: i64 = px_get_ch(c, x, y, 3)
+            when a == 0
+                texture.tex_set_px(out_tex, x, y, 0, 0, 0, 0)
+            else
+                bind hl: f64 = px_get_height(c, x - 1, y)
+                bind hr: f64 = px_get_height(c, x + 1, y)
+                bind hu: f64 = px_get_height(c, x, y - 1)
+                bind hd: f64 = px_get_height(c, x, y + 1)
+                bind gx: f64 = (hl - hr) * bump_scale
+                bind gy: f64 = (hd - hu) * bump_scale
+                bind nl: f64 = math3d.max_f64(0.0001, len3(gx, gy, 1.0))
+                bind nx: f64 = gx / nl
+                bind ny: f64 = gy / nl
+                bind nz: f64 = 1.0 / nl
+                bind diff: f64 = math3d.saturate(nx * nlx + ny * nly + nz * nlz)
+                bind hz: f64 = nz + 1.0
+                bind hv_l: f64 = math3d.max_f64(0.0001, len3(nlx, nly, hz))
+                bind ndh: f64 = math3d.saturate((nx * nlx + ny * nly + nz * hz) / hv_l)
+                bind spec: f64 = ndh * ndh * ndh * ndh * ndh * ndh * ndh * ndh * spec_strength
+                bind rim: f64 = (1.0 - nz) * (1.0 - nz) * rim_strength
+                bind shade: f64 = 0.25 + 0.75 * diff
+                bind br: f64 = px_get_ch(c, x, y, 0) as f64
+                bind bg: f64 = px_get_ch(c, x, y, 1) as f64
+                bind bb: f64 = px_get_ch(c, x, y, 2) as f64
+                texture.tex_set_px(out_tex, x, y, (br * shade + 255.0 * (spec + rim)) as i64, (bg * shade + 255.0 * (spec + rim)) as i64, (bb * shade + 255.0 * (spec + rim)) as i64, a)
+            x += 1
+        y += 1
+    rt_store_i64(c, 4, 0)
+
+pub op px_export_to_texture(c: i64, out_tex: i64) -> ()
+    bind w: i64 = rt_load_i64(c, 0)
+    bind h: i64 = rt_load_i64(c, 1)
+    var y: i64 = 0
+    loop while y < h
+        var x: i64 = 0
+        loop while x < w
+            texture.tex_set_px(out_tex, x, y, px_get_ch(c, x, y, 0), px_get_ch(c, x, y, 1), px_get_ch(c, x, y, 2), px_get_ch(c, x, y, 3))
+            x += 1
+        y += 1

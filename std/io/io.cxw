@@ -1,10 +1,22 @@
+-- CXW Standard Library — Freestanding I/O Helpers (std.io)
+-- Zero libc, zero Python, zero external dependencies.
+-- Structured console logging helpers (lines, ints, floats, booleans, key-value pairs,
+-- tagged log levels) layered directly on CXW's freestanding syscall runtime.
 unit std.io
+
+pub const LOG_DEBUG: i64 = 0
+pub const LOG_INFO: i64 = 1
+pub const LOG_WARN: i64 = 2
+pub const LOG_ERROR: i64 = 3
 
 pub op write_line(msg: text) -> ()
     println_text(msg)
 
 pub op write_int(value: i64) -> ()
     println_i64(value)
+
+pub op write_float(value: f64) -> ()
+    println_f64(value)
 
 pub op write_bool(value: bool) -> ()
     println_bool(value)
@@ -13,3 +25,34 @@ pub op write_kv_i64(label: text, value: i64) -> ()
     print_text(label)
     print_text(" = ")
     println_i64(value)
+
+pub op write_kv_f64(label: text, value: f64) -> ()
+    print_text(label)
+    print_text(" = ")
+    println_f64(value)
+
+pub op write_kv_bool(label: text, value: bool) -> ()
+    print_text(label)
+    print_text(" = ")
+    println_bool(value)
+
+pub op write_kv_text(label: text, value: text) -> ()
+    print_text(label)
+    print_text(" = ")
+    println_text(value)
+
+pub op log_msg(level: i64, msg: text) -> ()
+    when level == LOG_DEBUG
+        print_text("[DEBUG] ")
+    else when level == LOG_INFO
+        print_text("[INFO] ")
+    else when level == LOG_WARN
+        print_text("[WARN] ")
+    else
+        print_text("[ERROR] ")
+    println_text(msg)
+
+pub op write_banner(title: text) -> ()
+    println_text("============================================================")
+    println_text(title)
+    println_text("============================================================")

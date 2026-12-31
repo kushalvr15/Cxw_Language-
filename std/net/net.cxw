@@ -1,3 +1,7 @@
+-- CXW Standard Library — Networking & Protocol Helpers (std.net)
+-- Zero libc, zero Python, zero external dependencies.
+-- Protocol constants, port & HTTP status classifiers, IPv4 packing/unpacking,
+-- packet framing, and retryable error helpers.
 unit std.net
 
 pub const PROTO_TCP: i64 = 1
@@ -6,12 +10,19 @@ pub const PROTO_HTTP: i64 = 3
 pub const PROTO_WS: i64 = 4
 pub const PROTO_TLS: i64 = 5
 pub const PROTO_DNS: i64 = 6
+pub const PROTO_QUIC: i64 = 7
 
 pub op is_valid_port(port: i64) -> bool
     give port >= 1 and port <= 65535
 
 pub op is_privileged_port(port: i64) -> bool
     give port >= 1 and port <= 1023
+
+pub op is_ephemeral_port(port: i64) -> bool
+    give port >= 49152 and port <= 65535
+
+pub op is_http_info(status: i64) -> bool
+    give status >= 100 and status <= 199
 
 pub op is_http_ok(status: i64) -> bool
     give status >= 200 and status <= 299
@@ -24,3 +35,32 @@ pub op is_http_client_err(status: i64) -> bool
 
 pub op is_http_server_err(status: i64) -> bool
     give status >= 500 and status <= 599
+
+pub op is_http_retryable(status: i64) -> bool
+    give status == 408 or status == 429 or status == 502 or status == 503 or status == 504
+
+pub op pack_ipv4(a: i64, b: i64, c: i64, d: i64) -> i64
+    give ((a & 255) << 24) | ((b & 255) << 16) | ((c & 255) << 8) | (d & 255)
+
+pub op ipv4_octet(ip: i64, idx: i64) -> i64
+    when idx == 0
+        give (ip >> 24) & 255
+    else when idx == 1
+        give (ip >> 16) & 255
+    else when idx == 2
+        give (ip >> 8) & 255
+    give ip & 255
+
+pub op is_ipv4_loopback(ip: i64) -> bool
+    give ipv4_octet(ip, 0) == 127
+
+pub op is_ipv4_private(ip: i64) -> bool
+    bind o0: i64 = ipv4_octet(ip, 0)
+    bind o1: i64 = ipv4_octet(ip, 1)
+    when o0 == 10
+        give true
+    when o0 == 172 and o1 >= 16 and o1 <= 31
+        give true
+    when o0 == 192 and o1 == 168
+        give true
+    give false

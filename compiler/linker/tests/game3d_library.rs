@@ -61,7 +61,17 @@ fn load_game3d_files() -> Vec<(String, String)> {
         "std/game3d/real_physics.cxw",
         "std/game3d/asset_loader.cxw",
         "std/game3d/virtual_world.cxw",
+        "std/game3d/shapes_pixel.cxw",
         "std/wasm/wasm.cxw",
+        "std/core/core.cxw",
+        "std/io/io.cxw",
+        "std/ai/ai.cxw",
+        "std/gpu/gpu.cxw",
+        "std/net/net.cxw",
+        "std/os/os.cxw",
+        "std/data/data.cxw",
+        "std/concurrency/concurrency.cxw",
+        "std/graphics/graphics.cxw",
     ];
     rels.iter()
         .map(|r| {
@@ -172,7 +182,17 @@ use std.game3d.shader_gen
 use std.game3d.real_physics
 use std.game3d.asset_loader
 use std.game3d.virtual_world
+use std.game3d.shapes_pixel
 use std.wasm.wasm
+use std.core
+use std.io
+use std.ai
+use std.gpu
+use std.net
+use std.os
+use std.data
+use std.concurrency
+use std.graphics
 
 op main() -> i32
     var fails: i32 = 0
@@ -548,11 +568,95 @@ op main() -> i32
         println_text("FAIL virtual_world_3t")
         fails += 1
 
+    -- 20. Complex shapes (pentagon, hexagon, octagon, N-gon, star, cylinder, sphere,
+    --     semi-sphere, spear, semi-spear), line-to-curve, CSG & pixel-level editable PBR renderer
+    bind sp_pent: f64 = shapes_pixel.sdf2d_pentagon(0.0, 0.0, 1.0)
+    bind sp_pent_out: f64 = shapes_pixel.sdf2d_pentagon(0.0, 2.0, 1.0)
+    bind sp_hex: f64 = shapes_pixel.sdf2d_hexagon(0.0, 0.0, 1.0)
+    bind sp_oct: f64 = shapes_pixel.sdf2d_octagon(0.0, 0.0, 1.0)
+    bind sp_ng7: f64 = shapes_pixel.sdf2d_ngon(0.0, 0.0, 1.0, 7)
+    bind sp_star: f64 = shapes_pixel.sdf2d_star(0.0, 0.0, 1.0, 0.45, 5)
+    bind sp_cyl: f64 = shapes_pixel.sdf3d_cylinder(0.0, 0.0, 0.0, 1.0, 1.0)
+    bind sp_sph: f64 = shapes_pixel.sdf3d_sphere(0.0, 0.0, 0.0, 1.0)
+    bind sp_hemi_in: f64 = shapes_pixel.sdf3d_hemisphere(0.0, 0.5, 0.0, 1.0)
+    bind sp_hemi_out: f64 = shapes_pixel.sdf3d_hemisphere(0.0, -0.5, 0.0, 1.0)
+    bind sp_spear: f64 = shapes_pixel.sdf3d_spear(0.0, 1.0, 0.0, 0.1, 2.0, 0.35, 0.8)
+    bind sp_sspear: f64 = shapes_pixel.sdf3d_semi_spear(0.0, 0.5, 0.0, 0.4, 2.0)
+    bind sp_cone: f64 = shapes_pixel.sdf3d_cone(0.0, 0.2, 0.0, 1.0, 2.0)
+    bind sp_torus: f64 = shapes_pixel.sdf3d_torus(1.0, 0.0, 0.0, 1.0, 0.25)
+    bind sp_pyr: f64 = shapes_pixel.sdf3d_pyramid(0.0, 0.3, 0.0, 1.0, 2.0)
+    bind sp_csg_u: f64 = shapes_pixel.csg_smooth_union(0.1, 0.1, 0.5)
+    bind sp_sdfs_ok: bool = sp_pent < 0.0 and sp_pent_out > 0.0 and sp_hex < 0.0 and sp_oct < 0.0 and sp_ng7 < 0.0 and sp_star < 0.0 and sp_cyl < 0.0 and sp_sph < 0.0 and sp_hemi_in < 0.0 and sp_hemi_out > 0.0 and sp_spear < 0.0 and sp_sspear < 0.0 and sp_cone < 0.0 and sp_torus < 0.0 and sp_pyr < 0.0 and sp_csg_u < 0.1
+
+    -- Line-to-curve Bézier + Catmull-Rom + arc length
+    bind c_pt: i64 = math3d.fbuf_new(2)
+    shapes_pixel.curve_bend_line_eval_into(0.0, 0.0, 10.0, 0.0, 4.0, 0.5, c_pt)
+    bind bend_y: f64 = rt_load_f64(c_pt, 1)
+    bind arc_l: f64 = shapes_pixel.bezier3_arc_length(0.0, 0.0, 3.0, 4.0, 7.0, 4.0, 10.0, 0.0, 16)
+    bind d_bez: f64 = shapes_pixel.sdf2d_cubic_bezier(5.0, 3.0, 0.0, 0.0, 3.0, 4.0, 7.0, 4.0, 10.0, 0.0, 16)
+    math3d.fbuf_free(c_pt)
+    bind curve_ok: bool = bend_y > 1.5 and arc_l > 10.0 and d_bez < 0.5
+
+    -- Pixel-level editable canvas: set, undo, brush, AA pentagon/hexagon/star/curve/sphere/hemi/cylinder/spear, blur, smooth PBR
+    bind px: i64 = shapes_pixel.px_new(64, 64)
+    shapes_pixel.px_set(px, 5, 5, 250, 120, 40, 255)
+    bind px_r0: i64 = shapes_pixel.px_get_ch(px, 5, 5, 0)
+    shapes_pixel.px_save_undo(px)
+    shapes_pixel.px_set(px, 5, 5, 0, 0, 0, 0)
+    bind undone_ok: bool = shapes_pixel.px_undo(px)
+    bind px_r1: i64 = shapes_pixel.px_get_ch(px, 5, 5, 0)
+    shapes_pixel.px_rasterize_ngon_aa(px, 20.0, 20.0, 10.0, 5, 0.0, 230.0, 90.0, 60.0, 1.5, 255.0, 220.0, 120.0, 1.0)
+    shapes_pixel.px_rasterize_ngon_aa(px, 44.0, 20.0, 10.0, 6, 0.0, 70.0, 160.0, 240.0, 1.0, 220.0, 240.0, 255.0, 1.0)
+    shapes_pixel.px_rasterize_star_aa(px, 20.0, 44.0, 10.0, 0.45, 5, 0.0, 250.0, 200.0, 50.0, 1.0)
+    shapes_pixel.px_draw_line_to_curve_aa(px, 4.0, 56.0, 60.0, 56.0, -8.0, 1.5, 1.0, 100.0, 240.0, 160.0, 1.0)
+    shapes_pixel.px_rasterize_sphere_shaded(px, 44.0, 44.0, 9.0, 200.0, 80.0, 140.0, 0.5, 0.6, 0.7, false)
+    shapes_pixel.px_rasterize_sphere_shaded(px, 32.0, 32.0, 8.0, 120.0, 200.0, 220.0, 0.4, 0.7, 0.6, true)
+    shapes_pixel.px_rasterize_cylinder_shaded(px, 10.0, 32.0, 4.0, 9.0, 180.0, 185.0, 200.0, 0.6, 0.5, 0.6)
+    shapes_pixel.px_rasterize_spear_shaded(px, 56.0, 32.0, 24.0, 4.0, 1.5, 220.0, 230.0, 245.0, false)
+    shapes_pixel.px_stamp_brush(px, 32.0, 10.0, 4.0, 0.3, 255.0, 255.0, 255.0, 0.8, 0.5)
+    shapes_pixel.px_smooth_blur(px, 1)
+    bind pbr_tex: i64 = texture.tex_new(64, 64)
+    shapes_pixel.px_render_pbr_smooth(px, pbr_tex, 0.4, 0.7, 0.8, 0.45, 0.25, 2.0)
+    bind center_a: i64 = texture.tex_get_channel(pbr_tex, 20, 20, 3)
+    bind sph_a: i64 = texture.tex_get_channel(pbr_tex, 44, 44, 3)
+    bind bi_r: f64 = shapes_pixel.px_sample_bilinear_ch(px, 0.3125, 0.3125, 0)
+    texture.tex_free(pbr_tex)
+    shapes_pixel.px_free(px)
+    when sp_sdfs_ok == false or curve_ok == false or px_r0 != 250 or undone_ok == false or px_r1 != 250 or center_a < 200 or sph_a < 200 or bi_r < 50.0
+        println_text("FAIL shapes_pixel")
+        fails += 1
+
+    -- 21. Upgraded core std libraries verification
+    bind std_core_ok: bool = core.popcount_u64(15) == 4 and core.next_pow2(19) == 32 and core.is_pow2(64) and core.div_ceil_i64(10, 3) == 4
+    bind ai_sig: f64 = ai.sigmoid_f64(0.0)
+    bind ai_gelu: f64 = ai.gelu_approx_f64(1.0)
+    bind ai_buf: i64 = math3d.fbuf_new(3)
+    rt_store_f64(ai_buf, 0, 1.0)
+    rt_store_f64(ai_buf, 1, 2.0)
+    rt_store_f64(ai_buf, 2, 3.0)
+    ai.softmax_inplace(ai_buf, 3)
+    bind sm_sum: f64 = rt_load_f64(ai_buf, 0) + rt_load_f64(ai_buf, 1) + rt_load_f64(ai_buf, 2)
+    math3d.fbuf_free(ai_buf)
+    bind gpu_ok: bool = gpu.tensor_bytes(100, 4) == 512 and gpu.supports_mobile_tbdr(gpu.BACKEND_VULKAN) and gpu.supports_web_compute(gpu.BACKEND_WEBGPU)
+    bind ip_p: i64 = net.pack_ipv4(192, 168, 1, 10)
+    bind net_ok: bool = net.is_ipv4_private(ip_p) and net.is_http_retryable(503) and net.is_ephemeral_port(50000)
+    bind os_ok: bool = os.is_sandbox_safe(os.PERM_READ) and os.is_mobile_platform(os.PLATFORM_ANDROID)
+    bind dbuf: i64 = rt_heap_alloc(16)
+    data.write_u32_le(dbuf, 0, 305419896)
+    bind u32_rt: i64 = data.read_u32_le(dbuf, 0)
+    bind fnv_v: i64 = data.fnv1a_bytes(dbuf, 4)
+    rt_heap_free(dbuf)
+    bind conc_ok: bool = concurrency.worker_slice_start(100, 4, 1) == 25 and concurrency.worker_slice_end(100, 4, 3) == 100
+    bind gfx_ok: bool = graphics.luma_rec709(255, 255, 255) == 255 and graphics.unpack_r(graphics.blend_rgba_over(graphics.pack_rgba(0, 0, 0, 255), graphics.pack_rgba(200, 0, 0, 255))) == 200
+    when std_core_ok == false or math3d.abs_f64(ai_sig - 0.5) > 0.001 or ai_gelu < 0.7 or math3d.abs_f64(sm_sum - 1.0) > 0.001 or gpu_ok == false or net_ok == false or os_ok == false or u32_rt != 305419896 or fnv_v == 0 or conc_ok == false or gfx_ok == false
+        println_text("FAIL upgraded_std")
+        fails += 1
+
     when fails == 0
-        println_text("ALL_19_GAME3D_CHECKS_PASS")
+        println_text("ALL_21_GAME3D_AND_STD_CHECKS_PASS")
     give fails
 "#;
     let (ec, stdout) = compile_and_run_game3d("game3d_verify", "tests/game3d_verify.cxw", driver);
     assert_eq!(ec, 0, "game3d_verify failed with exit {}:\n{}", ec, stdout);
-    assert!(stdout.contains("ALL_19_GAME3D_CHECKS_PASS"), "stdout:\n{}", stdout);
+    assert!(stdout.contains("ALL_21_GAME3D_AND_STD_CHECKS_PASS"), "stdout:\n{}", stdout);
 }

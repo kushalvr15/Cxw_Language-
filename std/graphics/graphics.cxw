@@ -1,3 +1,7 @@
+-- CXW Standard Library — 2D Graphics, Color & Raster Helpers (std.graphics)
+-- Zero libc, zero Python, zero external dependencies.
+-- Color packing/unpacking (RGBA8), channel lerp, Porter-Duff blending,
+-- luminance, grayscale conversion, AABB overlap, and pixel indexing.
 unit std.graphics
 
 pub op pack_rgba(r: i64, g: i64, b: i64, a: i64) -> i64
@@ -6,6 +10,38 @@ pub op pack_rgba(r: i64, g: i64, b: i64, a: i64) -> i64
     bind bb: i64 = (b & 255) << 8
     bind aa: i64 = a & 255
     give rr | gg | bb | aa
+
+pub op unpack_r(rgba: i64) -> i64
+    give (rgba >> 24) & 255
+
+pub op unpack_g(rgba: i64) -> i64
+    give (rgba >> 16) & 255
+
+pub op unpack_b(rgba: i64) -> i64
+    give (rgba >> 8) & 255
+
+pub op unpack_a(rgba: i64) -> i64
+    give rgba & 255
+
+pub op luma_rec709(r: i64, g: i64, b: i64) -> i64
+    give (r * 2126 + g * 7152 + b * 722) / 10000
+
+pub op lerp_u8(a: i64, b: i64, t256: i64) -> i64
+    bind t: i64 = t256
+    when t < 0
+        give a & 255
+    when t > 256
+        give b & 255
+    give ((a * (256 - t)) + (b * t)) >> 8
+
+pub op blend_rgba_over(dst_rgba: i64, src_rgba: i64) -> i64
+    bind sa: i64 = unpack_a(src_rgba)
+    bind inv: i64 = 255 - sa
+    bind r: i64 = (unpack_r(src_rgba) * sa + unpack_r(dst_rgba) * inv) / 255
+    bind g: i64 = (unpack_g(src_rgba) * sa + unpack_g(dst_rgba) * inv) / 255
+    bind b: i64 = (unpack_b(src_rgba) * sa + unpack_b(dst_rgba) * inv) / 255
+    bind a: i64 = sa + (unpack_a(dst_rgba) * inv) / 255
+    give pack_rgba(r, g, b, a)
 
 pub op aabb_overlap_2d(ax: i64, ay: i64, aw: i64, ah: i64, bx: i64, by: i64, bw: i64, bh: i64) -> bool
     give ax < (bx + bw) and (ax + aw) > bx and ay < (by + bh) and (ay + ah) > by

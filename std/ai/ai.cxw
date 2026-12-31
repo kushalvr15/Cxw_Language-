@@ -1,4 +1,13 @@
+-- CXW Standard Library — Native AI & Tensor Math Primitives (std.ai)
+-- Zero libc, zero Python, zero external dependencies.
+-- Activation functions (ReLU, LeakyReLU, Sigmoid, Tanh, SiLU/Swish, GELU approx),
+-- loss functions (MSE, MAE, Huber), vector dot products / cosine similarity / L2 norm,
+-- and integer-quantized fast-path ops for embedded/mobile/server inference.
 unit std.ai
+
+use std.game3d.math3d
+
+-- ── Integer / Quantized Fast-Path Ops ─────────────────────────────────────────
 
 pub op relu_i64(x: i64) -> i64
     when x > 0
@@ -19,3 +28,99 @@ pub op l1_dist_i64(a: i64, b: i64) -> i64
     when a >= b
         give a - b
     give b - a
+
+pub op clamp_i8_q(x: i64) -> i64
+    when x < -128
+        give -128
+    else when x > 127
+        give 127
+    give x
+
+-- ── Floating-Point Activations (f64 SSE2, zero libm) ──────────────────────────
+
+pub op relu_f64(x: f64) -> f64
+    when x > 0.0
+        give x
+    give 0.0
+
+pub op leaky_relu_f64(x: f64, alpha: f64) -> f64
+    when x > 0.0
+        give x
+    give x * alpha
+
+pub op sigmoid_f64(x: f64) -> f64
+    bind c: f64 = math3d.clamp_f64(x, -20.0, 20.0)
+    give 1.0 / (1.0 + math3d.exp_f64(-c))
+
+pub op tanh_f64(x: f64) -> f64
+    bind c: f64 = math3d.clamp_f64(x, -12.0, 12.0)
+    bind ep: f64 = math3d.exp_f64(c)
+    bind en: f64 = math3d.exp_f64(-c)
+    give (ep - en) / (ep + en)
+
+pub op silu_f64(x: f64) -> f64
+    give x * sigmoid_f64(x)
+
+pub op gelu_approx_f64(x: f64) -> f64
+    -- Fast tanh approximation: 0.5*x*(1 + tanh(sqrt(2/pi)*(x + 0.044715*x^3)))
+    bind inner: f64 = 0.7978845608 * (x + 0.044715 * x * x * x)
+    give 0.5 * x * (1.0 + tanh_f64(inner))
+
+-- ── Loss Functions ────────────────────────────────────────────────────────────
+
+pub op mse_pair(pred: f64, target: f64) -> f64
+    bind d: f64 = pred - target
+    give d * d
+
+pub op mae_pair(pred: f64, target: f64) -> f64
+    give math3d.abs_f64(pred - target)
+
+pub op huber_loss(pred: f64, target: f64, delta: f64) -> f64
+    bind a: f64 = math3d.abs_f64(pred - target)
+    when a <= delta
+        give 0.5 * a * a
+    give delta * (a - 0.5 * delta)
+
+-- ── Buffer Vector Ops (zero-alloc f64* slices) ────────────────────────────────
+
+pub op vec_dot_f64(a: i64, b: i64, len: i64) -> f64
+    var acc: f64 = 0.0
+    var i: i64 = 0
+    loop while i < len
+        acc += rt_load_f64(a, i) * rt_load_f64(b, i)
+        i += 1
+    give acc
+
+pub op vec_l2_norm_f64(a: i64, len: i64) -> f64
+    give math3d.sqrt_f64(vec_dot_f64(a, a, len))
+
+pub op vec_cosine_sim_f64(a: i64, b: i64, len: i64) -> f64
+    bind denom: f64 = vec_l2_norm_f64(a, len) * vec_l2_norm_f64(b, len)
+    when denom <= 0.0000001
+        give 0.0
+    give vec_dot_f64(a, b, len) / denom
+
+pub op softmax_inplace(buf: i64, len: i64) -> ()
+    when len <= 0
+        give
+    var max_v: f64 = rt_load_f64(buf, 0)
+    var i: i64 = 1
+    loop while i < len
+        bind v: f64 = rt_load_f64(buf, i)
+        when v > max_v
+            max_v = v
+        i += 1
+    var sum_e: f64 = 0.0
+    i = 0
+    loop while i < len
+        bind e: f64 = math3d.exp_f64(rt_load_f64(buf, i) - max_v)
+        rt_store_f64(buf, i, e)
+        sum_e += e
+        i += 1
+    when sum_e <= 0.0000001
+        give
+    bind inv: f64 = 1.0 / sum_e
+    i = 0
+    loop while i < len
+        rt_store_f64(buf, i, rt_load_f64(buf, i) * inv)
+        i += 1

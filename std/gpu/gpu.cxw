@@ -1,3 +1,7 @@
+-- CXW Standard Library — GPU Compute & VRAM Pool Helpers (std.gpu)
+-- Zero libc, zero Python, zero external dependencies.
+-- Compute dispatch grid/workgroup sizing, 256-byte VRAM alignment, pool budget checks,
+-- tensor/buffer byte sizing, and backend capability identifiers (CPU/CUDA/Vulkan/ROCm/Metal/WebGPU).
 unit std.gpu
 
 pub const DEFAULT_VRAM_POOL_MB: i64 = 6144
@@ -8,6 +12,7 @@ pub const BACKEND_CUDA: i64 = 1
 pub const BACKEND_VULKAN: i64 = 2
 pub const BACKEND_ROCM: i64 = 3
 pub const BACKEND_METAL: i64 = 4
+pub const BACKEND_WEBGPU: i64 = 5
 
 pub op grid_size(elements: i64, block_size: i64) -> i64
     when elements <= 0 or block_size <= 0
@@ -24,3 +29,24 @@ pub op align_vram(bytes: i64) -> i64
 
 pub op vram_fits(used_mb: i64, request_mb: i64, budget_mb: i64) -> bool
     give used_mb >= 0 and request_mb >= 0 and (used_mb + request_mb) <= budget_mb
+
+pub op vram_remaining_mb(used_mb: i64, budget_mb: i64) -> i64
+    when used_mb >= budget_mb
+        give 0
+    give budget_mb - used_mb
+
+pub op tensor_bytes(elem_count: i64, elem_bytes: i64) -> i64
+    when elem_count <= 0 or elem_bytes <= 0
+        give 0
+    give align_vram(elem_count * elem_bytes)
+
+pub op bytes_to_mb_ceil(bytes: i64) -> i64
+    when bytes <= 0
+        give 0
+    give (bytes + 1048575) / 1048576
+
+pub op supports_mobile_tbdr(backend_id: i64) -> bool
+    give backend_id == BACKEND_VULKAN or backend_id == BACKEND_METAL
+
+pub op supports_web_compute(backend_id: i64) -> bool
+    give backend_id == BACKEND_WEBGPU
