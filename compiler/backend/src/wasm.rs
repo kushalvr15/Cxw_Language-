@@ -88,8 +88,10 @@ fn export_name(raw: &str) -> String {
 pub fn emit_wasm_bytes(module: &IrModule) -> Vec<u8> {
     let funcs: Vec<&IrFunction> = module.functions.iter().filter(|f| !f.is_gpu_kernel).collect();
     let mut fn_index: BTreeMap<&str, u32> = BTreeMap::new();
+    let mut fn_is_void: BTreeMap<&str, bool> = BTreeMap::new();
     for (i, f) in funcs.iter().enumerate() {
         fn_index.insert(f.name.as_str(), i as u32);
+        fn_is_void.insert(f.name.as_str(), matches!(f.ret_ty, IrType::Void));
     }
 
     let mut wasm = Vec::with_capacity(1024);
@@ -126,21 +128,21 @@ pub fn emit_wasm_bytes(module: &IrModule) -> Vec<u8> {
         push_section(&mut wasm, 3, &sec_fn);
     }
 
-    // Section 5: Memory section (1 page = 64 KiB, growable up to 1024 pages = 64 MiB)
+    // Section 5: Memory section (17 pages = 1 MiB heap/framebuffer + 64 KiB stack, growable to 64 MiB)
     let mut sec_mem = Vec::new();
     push_uleb128(&mut sec_mem, 1);
     sec_mem.push(0x01); // has max
-    push_uleb128(&mut sec_mem, 1);
+    push_uleb128(&mut sec_mem, 17);
     push_uleb128(&mut sec_mem, 1024);
     push_section(&mut wasm, 5, &sec_mem);
 
-    // Section 6: Global section (global 0 = mutable i32 stack pointer $sp = 65536)
+    // Section 6: Global section (global 0 = mutable i32 stack pointer $sp = 1048576 + 65536 = 1114112)
     let mut sec_glb = Vec::new();
     push_uleb128(&mut sec_glb, 1);
     sec_glb.push(0x7F); // i32
     sec_glb.push(0x01); // mutable
     sec_glb.push(0x41); // i32.const
-    push_sleb128(&mut sec_glb, 65536);
+    push_sleb128(&mut sec_glb, 1114112);
     sec_glb.push(0x0B); // end expr
     push_section(&mut wasm, 6, &sec_glb);
 
@@ -171,7 +173,7 @@ pub fn emit_wasm_bytes(module: &IrModule) -> Vec<u8> {
     let mut sec_code = Vec::new();
     push_uleb128(&mut sec_code, funcs.len() as u64);
     for f in &funcs {
-        let body = emit_wasm_func_body(f, &fn_index);
+        let body = emit_wasm_func_body(f, &fn_index, &fn_is_void);
         push_uleb128(&mut sec_code, body.len() as u64);
         sec_code.extend_from_slice(&body);
     }
@@ -182,7 +184,7 @@ pub fn emit_wasm_bytes(module: &IrModule) -> Vec<u8> {
     wasm
 }
 
-fn emit_wasm_func_body(func: &IrFunction, fn_index: &BTreeMap<&str, u32>) -> Vec<u8> {
+fn emit_wasm_func_body(func: &IrFunction, fn_index: &BTreeMap<&str, u32>, fn_is_void: &BTreeMap<&str, bool>) -> Vec<u8> {
     let mut locals_map: BTreeMap<ValueId, (u32, WTy)> = BTreeMap::new();
     let mut extra_locals: Vec<WTy> = Vec::new();
     let mut next_local: u32 = 0;
@@ -281,14 +283,14 @@ fn emit_wasm_func_body(func: &IrFunction, fn_index: &BTreeMap<&str, u32>) -> Vec
             code.push(0x41); push_sleb128(&mut code, sid as i64);
             code.push(0x46); // i32.eq
             code.push(0x04); code.push(0x40); // if
-            emit_block_insts(bb, &locals_map, &stack_slots, fp_local, fn_index, &mut code);
+            emit_block_insts(bb, &locals_map, &stack_slots, fp_local, fn_index, fn_is_void, &mut code);
             emit_terminator(&bb.terminator, &locals_map, &bb_state, state_local, fp_local, frame_bytes, &func.ret_ty, &mut code);
             code.push(0x0B); // end if
         }
         code.push(0x0B); // end loop
         code.push(0x00); // unreachable
     } else if let Some(bb) = func.blocks.first() {
-        emit_block_insts(bb, &locals_map, &stack_slots, fp_local, fn_index, &mut code);
+        emit_block_insts(bb, &locals_map, &stack_slots, fp_local, fn_index, fn_is_void, &mut code);
         emit_terminator(&bb.terminator, &locals_map, &bb_state, None, fp_local, frame_bytes, &func.ret_ty, &mut code);
     } else if !matches!(func.ret_ty, IrType::Void) {
         emit_zero(WTy::from_ir(&func.ret_ty), &mut code);
@@ -340,6 +342,7 @@ fn emit_block_insts(
     stack_slots: &BTreeMap<ValueId, i32>,
     fp_local: Option<u32>,
     fn_index: &BTreeMap<&str, u32>,
+    fn_is_void: &BTreeMap<&str, bool>,
     code: &mut Vec<u8>,
 ) {
     for inst in &bb.insts {
@@ -491,20 +494,99 @@ fn emit_block_insts(
                 if let Some(d) = inst.dst { emit_set(d, locals, code); } else { code.push(0x1A); }
             }
             IrOp::Call { callee, args } => {
-                if let Some(&fidx) = fn_index.get(callee.as_str()) {
-                    for a in args {
-                        emit_get(*a, locals, code);
+                let short = callee.rsplit("::").next().unwrap_or(callee.as_str());
+                let emit_addr_byte = |base: ValueId, off: ValueId, code: &mut Vec<u8>| {
+                    emit_get(base, locals, code);
+                    code.push(0xA7); // i32.wrap_i64
+                    emit_get(off, locals, code);
+                    code.push(0xA7); // i32.wrap_i64
+                    code.push(0x6A); // i32.add
+                };
+                let emit_addr_qword = |base: ValueId, idx: ValueId, code: &mut Vec<u8>| {
+                    emit_get(base, locals, code);
+                    code.push(0xA7); // i32.wrap_i64
+                    emit_get(idx, locals, code);
+                    code.push(0xA7); // i32.wrap_i64
+                    code.push(0x41); push_sleb128(code, 3);
+                    code.push(0x74); // i32.shl (idx * 8)
+                    code.push(0x6A); // i32.add
+                };
+                let mut handled = true;
+                match (short, args.as_slice()) {
+                    ("rt_store_u8", &[buf, off, val]) => {
+                        emit_addr_byte(buf, off, code);
+                        emit_get(val, locals, code);
+                        code.push(0xA7); // i32.wrap_i64
+                        code.extend_from_slice(&[0x3A, 0x00, 0x00]); // i32.store8 align=1
+                        if let Some(d) = inst.dst { emit_zero(dst_ty, code); emit_set(d, locals, code); }
                     }
-                    code.push(0x10); // call
-                    push_uleb128(code, fidx as u64);
-                    if let Some(d) = inst.dst {
+                    ("rt_load_u8", &[buf, off]) => {
+                        emit_addr_byte(buf, off, code);
+                        code.extend_from_slice(&[0x2D, 0x00, 0x00]); // i32.load8_u align=1
+                        code.push(0xAD); // i64.extend_i32_u
+                        if let Some(d) = inst.dst { emit_set(d, locals, code); } else { code.push(0x1A); }
+                    }
+                    ("rt_store_i64", &[buf, idx, val]) => {
+                        emit_addr_qword(buf, idx, code);
+                        emit_get(val, locals, code);
+                        code.extend_from_slice(&[0x37, 0x03, 0x00]); // i64.store align=8
+                        if let Some(d) = inst.dst { emit_zero(dst_ty, code); emit_set(d, locals, code); }
+                    }
+                    ("rt_load_i64", &[buf, idx]) => {
+                        emit_addr_qword(buf, idx, code);
+                        code.extend_from_slice(&[0x29, 0x03, 0x00]); // i64.load align=8
+                        if let Some(d) = inst.dst { emit_set(d, locals, code); } else { code.push(0x1A); }
+                    }
+                    ("rt_store_f64", &[buf, idx, val]) => {
+                        emit_addr_qword(buf, idx, code);
+                        emit_get(val, locals, code);
+                        code.extend_from_slice(&[0x39, 0x03, 0x00]); // f64.store align=8
+                        if let Some(d) = inst.dst { emit_zero(dst_ty, code); emit_set(d, locals, code); }
+                    }
+                    ("rt_load_f64", &[buf, idx]) => {
+                        emit_addr_qword(buf, idx, code);
+                        code.extend_from_slice(&[0x2B, 0x03, 0x00]); // f64.load align=8
+                        if let Some(d) = inst.dst { emit_set(d, locals, code); } else { code.push(0x1A); }
+                    }
+                    ("rt_f64_sqrt", &[x]) => {
+                        emit_get(x, locals, code);
+                        code.push(0x9F); // f64.sqrt
+                        if let Some(d) = inst.dst { emit_set(d, locals, code); } else { code.push(0x1A); }
+                    }
+                    ("rt_f64_to_bits", &[x]) => {
+                        emit_get(x, locals, code);
+                        code.push(0xBD); // i64.reinterpret_f64
+                        if let Some(d) = inst.dst { emit_set(d, locals, code); } else { code.push(0x1A); }
+                    }
+                    ("rt_bits_to_f64", &[x]) => {
+                        emit_get(x, locals, code);
+                        code.push(0xBF); // f64.reinterpret_i64
+                        if let Some(d) = inst.dst { emit_set(d, locals, code); } else { code.push(0x1A); }
+                    }
+                    _ => handled = false,
+                }
+                if !handled {
+                    if let Some(&fidx) = fn_index.get(callee.as_str()) {
+                        let callee_void = fn_is_void.get(callee.as_str()).copied().unwrap_or(false);
+                        for a in args {
+                            emit_get(*a, locals, code);
+                        }
+                        code.push(0x10); // call
+                        push_uleb128(code, fidx as u64);
+                        if callee_void {
+                            if let Some(d) = inst.dst {
+                                emit_zero(dst_ty, code);
+                                emit_set(d, locals, code);
+                            }
+                        } else if let Some(d) = inst.dst {
+                            emit_set(d, locals, code);
+                        } else {
+                            code.push(0x1A); // drop unused return value
+                        }
+                    } else if let Some(d) = inst.dst {
+                        emit_zero(dst_ty, code);
                         emit_set(d, locals, code);
-                    } else if !matches!(inst.ty, IrType::Void) {
-                        code.push(0x1A);
                     }
-                } else if let Some(d) = inst.dst {
-                    emit_zero(dst_ty, code);
-                    emit_set(d, locals, code);
                 }
             }
             _ => {

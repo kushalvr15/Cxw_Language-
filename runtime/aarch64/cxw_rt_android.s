@@ -48,6 +48,41 @@ cxw_rt_argv_ptr:
 .global cxw_rt_store_f64
 .global cxw_rt_load_u8
 .global cxw_rt_store_u8
+.global cxw_rt_memcpy
+.global cxw_rt_streq
+.global cxw_rt_buf_append_byte
+.global cxw_rt_buf_append_cstr
+.global cxw_rt_buf_append_i64
+.global cxw_fn_rt_exit
+.global cxw_fn_rt_argc
+.global cxw_fn_rt_argv
+.global cxw_fn_rt_pow_i64
+.global cxw_fn_rt_heap_alloc
+.global cxw_fn_rt_heap_free
+.global cxw_fn_rt_open_write
+.global cxw_fn_rt_open_read
+.global cxw_fn_rt_read
+.global cxw_fn_rt_read_fd
+.global cxw_fn_rt_write_fd
+.global cxw_fn_rt_close
+.global cxw_fn_rt_print_text
+.global cxw_fn_rt_println_text
+.global cxw_fn_rt_println_i64
+.global cxw_fn_rt_println_bool
+.global cxw_fn_rt_f64_sqrt
+.global cxw_fn_rt_f64_to_bits
+.global cxw_fn_rt_bits_to_f64
+.global cxw_fn_rt_load_i64
+.global cxw_fn_rt_store_i64
+.global cxw_fn_rt_load_f64
+.global cxw_fn_rt_store_f64
+.global cxw_fn_rt_load_u8
+.global cxw_fn_rt_store_u8
+.global cxw_fn_rt_memcpy
+.global cxw_fn_rt_streq
+.global cxw_fn_rt_buf_append_byte
+.global cxw_fn_rt_buf_append_cstr
+.global cxw_fn_rt_buf_append_i64
 .global ANativeActivity_onCreate
 .extern cxw_main
 
@@ -74,15 +109,18 @@ ANativeActivity_onCreate:
     ldp x29, x30, [sp], #16
     ret
 
+cxw_fn_rt_exit:
 cxw_rt_exit:
     mov x8, #93             // __NR_exit_group
     svc #0
 
+cxw_fn_rt_argc:
 cxw_rt_argc:
     adrp x9, cxw_rt_argc_val
     ldr x0, [x9, :lo12:cxw_rt_argc_val]
     ret
 
+cxw_fn_rt_argv:
 cxw_rt_argv:
     cmp x0, #0
     blt .Largv_null
@@ -99,6 +137,7 @@ cxw_rt_argv:
     ret
 
 // cxw_rt_pow_i64(base: x0, exp: x1) -> x0
+cxw_fn_rt_pow_i64:
 cxw_rt_pow_i64:
     mov x9, #1
     cmp x1, #0
@@ -117,6 +156,7 @@ cxw_rt_pow_i64:
 
 // cxw_rt_heap_alloc(bytes: x0) -> ptr (x0) via mmap anonymous RW (PROT_READ|PROT_WRITE=3, MAP_PRIVATE|MAP_ANONYMOUS=0x22)
 // Stores allocation length in 16-byte header so cxw_rt_heap_free can call munmap accurately.
+cxw_fn_rt_heap_alloc:
 cxw_rt_heap_alloc:
     add x9, x0, #16
     mov x0, #0              // addr = NULL
@@ -137,6 +177,7 @@ cxw_rt_heap_alloc:
     ret
 
 // cxw_rt_heap_free(ptr: x0) -> ()
+cxw_fn_rt_heap_free:
 cxw_rt_heap_free:
     cbz x0, .Lfree_done
     sub x0, x0, #16
@@ -147,6 +188,7 @@ cxw_rt_heap_free:
     ret
 
 // File I/O via openat(AT_FDCWD=-100, path, flags, mode)
+cxw_fn_rt_open_write:
 cxw_rt_open_write:
     mov x1, x0
     mov x0, #-100           // AT_FDCWD
@@ -156,6 +198,7 @@ cxw_rt_open_write:
     svc #0
     ret
 
+cxw_fn_rt_open_read:
 cxw_rt_open_read:
     mov x1, x0
     mov x0, #-100           // AT_FDCWD
@@ -165,22 +208,27 @@ cxw_rt_open_read:
     svc #0
     ret
 
+cxw_fn_rt_read:
+cxw_fn_rt_read_fd:
 cxw_rt_read_fd:
     mov x8, #63             // __NR_read
     svc #0
     ret
 
+cxw_fn_rt_write_fd:
 cxw_rt_write_fd:
     mov x8, #64             // __NR_write
     svc #0
     ret
 
+cxw_fn_rt_close:
 cxw_rt_close:
     mov x8, #57             // __NR_close
     svc #0
     ret
 
 // Console output helpers (fd = 1 stdout)
+cxw_fn_rt_print_text:
 cxw_rt_print_text:
     mov x1, x0
     mov x2, #0
@@ -195,6 +243,7 @@ cxw_rt_print_text:
     svc #0
     ret
 
+cxw_fn_rt_println_text:
 cxw_rt_println_text:
     stp x29, x30, [sp, #-16]!
     mov x29, sp
@@ -208,6 +257,7 @@ cxw_rt_println_text:
     ldp x29, x30, [sp], #16
     ret
 
+cxw_fn_rt_println_bool:
 cxw_rt_println_bool:
     cbz x0, .Lpr_false
     adrp x1, .Ltrue_str
@@ -224,6 +274,7 @@ cxw_rt_println_bool:
     svc #0
     ret
 
+cxw_fn_rt_println_i64:
 cxw_rt_println_i64:
     sub sp, sp, #48
     add x9, sp, #47
@@ -261,38 +312,145 @@ cxw_rt_println_i64:
     ret
 
 // Hardware ARM64 FP/NEON math & typed memory intrinsics
+cxw_fn_rt_f64_sqrt:
 cxw_rt_f64_sqrt:
     fsqrt d0, d0
     ret
 
+cxw_fn_rt_f64_to_bits:
 cxw_rt_f64_to_bits:
     fmov x0, d0
     ret
 
+cxw_fn_rt_bits_to_f64:
 cxw_rt_bits_to_f64:
     fmov d0, x0
     ret
 
+cxw_fn_rt_load_i64:
 cxw_rt_load_i64:
     ldr x0, [x0, x1, lsl #3]
     ret
 
+cxw_fn_rt_store_i64:
 cxw_rt_store_i64:
     str x2, [x0, x1, lsl #3]
     ret
 
+cxw_fn_rt_load_f64:
 cxw_rt_load_f64:
     ldr d0, [x0, x1, lsl #3]
     ret
 
+cxw_fn_rt_store_f64:
 cxw_rt_store_f64:
     str d0, [x0, x1, lsl #3]
     ret
 
+cxw_fn_rt_load_u8:
 cxw_rt_load_u8:
     ldrb w0, [x0, x1]
     ret
 
+cxw_fn_rt_store_u8:
 cxw_rt_store_u8:
     strb w2, [x0, x1]
+    ret
+
+// cxw_rt_memcpy(dst: x0, src: x1, len: x2) -> ()
+cxw_fn_rt_memcpy:
+cxw_rt_memcpy:
+    cmp x2, #0
+    ble .Lmc_done
+    mov x9, #0
+.Lmc_loop:
+    ldrb w10, [x1, x9]
+    strb w10, [x0, x9]
+    add x9, x9, #1
+    cmp x9, x2
+    blt .Lmc_loop
+.Lmc_done:
+    ret
+
+// cxw_rt_streq(a: x0, b: x1) -> bool (0 or 1 in x0)
+cxw_fn_rt_streq:
+cxw_rt_streq:
+    cbz x0, .Lsq_check_null
+    cbz x1, .Lsq_false
+.Lsq_loop:
+    ldrb w9, [x0], #1
+    ldrb w10, [x1], #1
+    cmp w9, w10
+    bne .Lsq_false
+    cbnz w9, .Lsq_loop
+.Lsq_true:
+    mov x0, #1
+    ret
+.Lsq_check_null:
+    cbz x1, .Lsq_true
+.Lsq_false:
+    mov x0, #0
+    ret
+
+// cxw_rt_buf_append_byte(buf: x0, len: x1, byte_val: x2) -> new_len (x0)
+cxw_fn_rt_buf_append_byte:
+cxw_rt_buf_append_byte:
+    strb w2, [x0, x1]
+    add x0, x1, #1
+    ret
+
+// cxw_rt_buf_append_cstr(buf: x0, len: x1, cstr: x2) -> new_len (x0)
+cxw_fn_rt_buf_append_cstr:
+cxw_rt_buf_append_cstr:
+    mov x9, x1
+    cbz x2, .Lbac_done
+.Lbac_loop:
+    ldrb w10, [x2], #1
+    cbz w10, .Lbac_done
+    strb w10, [x0, x9]
+    add x9, x9, #1
+    b .Lbac_loop
+.Lbac_done:
+    mov x0, x9
+    ret
+
+// cxw_rt_buf_append_i64(buf: x0, len: x1, val: x2) -> new_len (x0)
+cxw_fn_rt_buf_append_i64:
+cxw_rt_buf_append_i64:
+    sub sp, sp, #32
+    add x9, sp, #31
+    mov x10, #0             // digit count
+    mov x11, #0             // is_neg
+    cmp x2, #0
+    bge .Lbai_pos
+    mov x11, #1
+    neg x2, x2
+.Lbai_pos:
+    mov x12, #10
+.Lbai_loop:
+    udiv x13, x2, x12
+    msub x14, x13, x12, x2
+    add w14, w14, #48
+    strb w14, [x9]
+    sub x9, x9, #1
+    add x10, x10, #1
+    mov x2, x13
+    cbnz x2, .Lbai_loop
+    cbz x11, .Lbai_copy_prep
+    mov w14, #45            // '-'
+    strb w14, [x9]
+    sub x9, x9, #1
+    add x10, x10, #1
+.Lbai_copy_prep:
+    add x9, x9, #1          // start of formatted bytes
+.Lbai_copy:
+    cbz x10, .Lbai_done
+    ldrb w14, [x9], #1
+    strb w14, [x0, x1]
+    add x1, x1, #1
+    sub x10, x10, #1
+    b .Lbai_copy
+.Lbai_done:
+    mov x0, x1
+    add sp, sp, #32
     ret
