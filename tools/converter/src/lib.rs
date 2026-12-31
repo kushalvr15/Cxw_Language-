@@ -166,6 +166,9 @@ pub fn convert_library_with_strategy(
         writeln!(cxw_src, "-- Source SHA-256: {}", inspection.sha256).unwrap();
         writeln!(cxw_src, "-- License: {}", inspection.license).unwrap();
         writeln!(cxw_src, "unit converted.{}\n", safe_name).unwrap();
+        if translated_blocks.iter().any(|b| b.contains("math3d.")) {
+            writeln!(cxw_src, "use std.game3d.math3d\n").unwrap();
+        }
         for blk in &translated_blocks {
             cxw_src.push_str(blk);
             cxw_src.push('\n');
@@ -519,6 +522,31 @@ fn translate_block(src: &str, indent: usize, out: &mut String) {
             translate_block(&inner, indent + 1, out);
             continue;
         }
+        if rem.starts_with("do") && next_is_delim(&rem, 2) {
+            i += 2;
+            let (inner, after_blk) = read_stmt_or_block(&chars, i);
+            i = after_blk;
+            while i < chars.len() && chars[i].is_whitespace() {
+                i += 1;
+            }
+            let rem2: String = chars[i..].iter().collect();
+            let cond = if rem2.starts_with("while") && next_is_delim(&rem2, 5) {
+                i += 5;
+                let (c, after_c) = read_paren_expr(&chars, i);
+                i = after_c;
+                while i < chars.len() && (chars[i].is_whitespace() || chars[i] == ';') {
+                    i += 1;
+                }
+                c
+            } else {
+                "false".to_string()
+            };
+            writeln!(out, "{}loop", pad).unwrap();
+            translate_block(&inner, indent + 1, out);
+            writeln!(out, "{}    when ({}) == false", pad, translate_expr(&cond)).unwrap();
+            writeln!(out, "{}        stop", pad).unwrap();
+            continue;
+        }
         if rem.starts_with("for") && next_is_delim(&rem, 3) {
             i += 3;
             let (header, after_hdr) = read_paren_expr(&chars, i);
@@ -563,6 +591,11 @@ fn translate_block(src: &str, indent: usize, out: &mut String) {
             let expr = rest.trim();
             if expr.is_empty() {
                 writeln!(out, "{}give", pad).unwrap();
+            } else if let Some((c_part, t_part, f_part)) = split_ternary(expr) {
+                writeln!(out, "{}when {}", pad, translate_expr(c_part)).unwrap();
+                writeln!(out, "{}    give {}", pad, translate_expr(t_part)).unwrap();
+                writeln!(out, "{}else", pad).unwrap();
+                writeln!(out, "{}    give {}", pad, translate_expr(f_part)).unwrap();
             } else {
                 writeln!(out, "{}give {}", pad, translate_expr(expr)).unwrap();
             }
@@ -576,6 +609,25 @@ fn translate_block(src: &str, indent: usize, out: &mut String) {
             writeln!(out, "{}{}", pad, translate_step_stmt(t)).unwrap();
         }
     }
+}
+
+fn split_ternary(expr: &str) -> Option<(&str, &str, &str)> {
+    let mut depth = 0i32;
+    let mut q_idx = None;
+    for (idx, ch) in expr.char_indices() {
+        match ch {
+            '(' => depth += 1,
+            ')' => depth -= 1,
+            '?' if depth == 0 && q_idx.is_none() => q_idx = Some(idx),
+            ':' if depth == 0 => {
+                if let Some(q) = q_idx {
+                    return Some((expr[..q].trim(), expr[q + 1..idx].trim(), expr[idx + 1..].trim()));
+                }
+            }
+            _ => {}
+        }
+    }
+    None
 }
 
 fn translate_step_stmt(stmt: &str) -> String {
@@ -601,18 +653,25 @@ fn try_translate_var_decl(stmt: &str) -> Option<String> {
         return None;
     }
     let lhs = lhs.trim();
-    if lhs.ends_with('+') || lhs.ends_with('-') || lhs.ends_with('*') || lhs.ends_with('/') || lhs.ends_with('%') {
+    if lhs.ends_with('+') || lhs.ends_with('-') || lhs.ends_with('*') || lhs.ends_with('/') || lhs.ends_with('%') || lhs.ends_with('&') || lhs.ends_with('|') || lhs.ends_with('^') {
         return None;
     }
-    let last_sp = lhs.rfind(char::is_whitespace)?;
-    let raw_ty = lhs[..last_sp].trim();
-    let var_name = lhs[last_sp + 1..].trim();
+    let (is_const, cleaned_lhs) = if let Some(rest) = lhs.strip_prefix("const ") {
+        (true, rest.trim())
+    } else {
+        (false, lhs)
+    };
+    let last_sp = cleaned_lhs.rfind(char::is_whitespace)?;
+    let raw_ty = cleaned_lhs[..last_sp].trim();
+    let var_name = cleaned_lhs[last_sp + 1..].trim();
     let mapping = cxw_c_abi::map_c_type(raw_ty);
     if !mapping.compatible || raw_ty == var_name {
         return None;
     }
+    let kw = if is_const { "bind" } else { "var" };
     Some(format!(
-        "var {}: {} = {}",
+        "{} {}: {} = {}",
+        kw,
         sanitize_ident(var_name),
         mapping.cxw_type,
         translate_expr(rhs.trim())
@@ -620,7 +679,15 @@ fn try_translate_var_decl(stmt: &str) -> Option<String> {
 }
 
 fn translate_expr(expr: &str) -> String {
-    let mut s = expr.replace("&&", " and ").replace("||", " or ");
+    let mut s = expr
+        .replace("&&", " and ")
+        .replace("||", " or ")
+        .replace("sqrt(", "rt_f64_sqrt(")
+        .replace("fabs(", "math3d.abs_f64(")
+        .replace("fmin(", "math3d.min_f64(")
+        .replace("fmax(", "math3d.max_f64(")
+        .replace("floor(", "math3d.floor_f64(")
+        .replace("ceil(", "math3d.ceil_f64(");
     while s.contains("  ") {
         s = s.replace("  ", " ");
     }
@@ -682,5 +749,32 @@ fn read_stmt_or_block(chars: &[char], mut i: usize) -> (String, usize) {
         let end = (i + 1).min(chars.len());
         let stmt: String = chars[start..end].iter().collect();
         (stmt, end)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn stage1_converts_dowhile_ternary_const_and_math_intrinsics() {
+        let cf = CFunction {
+            name: "clamp_dist".into(),
+            raw_ret: "double".into(),
+            ret_mapping: cxw_c_abi::map_c_type("double"),
+            params: vec![cxw_c_abi::CParam {
+                raw_type: "double".into(),
+                name: "x".into(),
+                mapping: cxw_c_abi::map_c_type("double"),
+            }],
+            body: Some("const double a = fabs(x); do { a += 1.0; } while (a < 2.0); return a > 5.0 ? 5.0 : sqrt(a);".into()),
+            convertible_to_cxw: true,
+            non_convertible_reasons: Vec::new(),
+        };
+        let code = translate_c_function(&cf).unwrap();
+        assert!(code.contains("bind a: f64 = math3d.abs_f64(x)"), "got:\n{}", code);
+        assert!(code.contains("loop\n"), "got:\n{}", code);
+        assert!(code.contains("when a > 5.0\n"), "got:\n{}", code);
+        assert!(code.contains("rt_f64_sqrt(a)"), "got:\n{}", code);
     }
 }

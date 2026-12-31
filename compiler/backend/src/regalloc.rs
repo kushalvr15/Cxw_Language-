@@ -9,6 +9,10 @@ use std::collections::{BTreeMap, BTreeSet};
 /// Callee-saved general-purpose registers available for allocation on SysV64 and Win64.
 pub const CALLEE_SAVED_GPRS: &[&str] = &["%rbx", "%r12", "%r13", "%r14", "%r15"];
 
+/// Volatile caller-saved GPRs never clobbered by backend instruction lowering or arg passing.
+/// Safe on both SysV64 and Win64 for any value whose live interval does not cross a call.
+pub const CALLER_SAVED_GPRS: &[&str] = &["%r10", "%r11"];
+
 /// Scratch-safe XMM registers for SysV64 leaf functions (never clobbered by emitter or prologue).
 pub const LEAF_XMM_REGS: &[&str] = &[
     "%xmm8", "%xmm9", "%xmm10", "%xmm11", "%xmm12", "%xmm13", "%xmm14", "%xmm15",
@@ -86,6 +90,7 @@ pub fn allocate_registers_with_xmm(func: &IrFunction, allow_leaf_xmm: bool) -> R
     let mut last_use: BTreeMap<ValueId, usize> = BTreeMap::new();
     let mut def_count: BTreeMap<ValueId, usize> = BTreeMap::new();
 
+    let mut call_positions: Vec<usize> = Vec::new();
     let mut pos = 0usize;
     for (vid, _, _) in &func.params {
         def_pos.insert(*vid, 0);
@@ -97,6 +102,21 @@ pub fn allocate_registers_with_xmm(func: &IrFunction, allow_leaf_xmm: bool) -> R
         bb_start.insert(bb.id, pos);
         for inst in &bb.insts {
             pos += 1;
+            let emits_call = matches!(
+                &inst.op,
+                IrOp::Call { .. }
+                    | IrOp::ExternCall { .. }
+                    | IrOp::HeapAlloc { .. }
+                    | IrOp::ArenaEnter { .. }
+                    | IrOp::ArenaAlloc { .. }
+                    | IrOp::ArenaReset { .. }
+                    | IrOp::LeaseAcquire { .. }
+                    | IrOp::LeaseRelease { .. }
+                    | IrOp::BinOp { op: cxw_ir::IrBinOp::Pow, .. }
+            );
+            if emits_call {
+                call_positions.push(pos);
+            }
             for opnd in inst.op.operands() {
                 last_use.entry(opnd).and_modify(|p| *p = (*p).max(pos)).or_insert(pos);
             }
@@ -156,10 +176,13 @@ pub fn allocate_registers_with_xmm(func: &IrFunction, allow_leaf_xmm: bool) -> R
     intervals.sort_by_key(|iv| (iv.start, iv.val.0));
     fp_intervals.sort_by_key(|iv| (iv.start, iv.val.0));
 
-    // 4. Linear-scan assignment across CALLEE_SAVED_GPRS.
+    // 4. Linear-scan assignment: prefer volatile caller-saved GPRs (%r10, %r11) when
+    //    the interval does not cross any call, eliminating unnecessary prologue push/pop.
     let mut value_loc: BTreeMap<ValueId, ValueLoc> = BTreeMap::new();
     let mut active: Vec<(usize, &'static str, ValueId)> = Vec::new(); // (end, reg, val)
+    let mut caller_active: Vec<(usize, &'static str, ValueId)> = Vec::new();
     let mut free_regs: Vec<&'static str> = CALLEE_SAVED_GPRS.iter().copied().rev().collect();
+    let mut free_caller_regs: Vec<&'static str> = CALLER_SAVED_GPRS.iter().copied().rev().collect();
     let mut used_set: BTreeSet<&'static str> = BTreeSet::new();
 
     let mut slot_idx = 0i64;
@@ -180,6 +203,25 @@ pub fn allocate_registers_with_xmm(func: &IrFunction, allow_leaf_xmm: bool) -> R
                 free_regs.push(reg);
             } else {
                 i += 1;
+            }
+        }
+        let mut ci = 0;
+        while ci < caller_active.len() {
+            if caller_active[ci].0 < iv.start {
+                let (_, reg, _) = caller_active.remove(ci);
+                free_caller_regs.push(reg);
+            } else {
+                ci += 1;
+            }
+        }
+
+        let crosses_call = call_positions.iter().any(|&c| iv.start < c && c < iv.end);
+        if !crosses_call {
+            if let Some(reg) = free_caller_regs.pop() {
+                value_loc.insert(iv.val, ValueLoc::Reg(reg));
+                caller_active.push((iv.end, reg, iv.val));
+                caller_active.sort_by_key(|x| x.0);
+                continue;
             }
         }
 

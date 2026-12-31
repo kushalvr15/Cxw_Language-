@@ -60,6 +60,7 @@ fn load_game3d_files() -> Vec<(String, String)> {
         "std/game3d/shader_gen.cxw",
         "std/game3d/real_physics.cxw",
         "std/game3d/asset_loader.cxw",
+        "std/game3d/virtual_world.cxw",
         "std/wasm/wasm.cxw",
     ];
     rels.iter()
@@ -170,6 +171,7 @@ use std.game3d.raytracer
 use std.game3d.shader_gen
 use std.game3d.real_physics
 use std.game3d.asset_loader
+use std.game3d.virtual_world
 use std.wasm.wasm
 
 op main() -> i32
@@ -508,11 +510,49 @@ op main() -> i32
         println_text("FAIL asset_loader_wasm")
         fails += 1
 
+    -- 19. 3-Trillion Virtual Shape World (hierarchical frustum/LOD culling) + 8 parametric SDF shapes
+    bind vw: i64 = virtual_world.vw_new_3_trillion(777)
+    bind vw_tot: i64 = virtual_world.vw_total_shapes(vw)
+    bind vw_mem: i64 = virtual_world.vw_memory_bytes(vw)
+    bind vw_cam: i64 = math3d.fbuf_new(7)
+    rt_store_f64(vw_cam, 0, 32000.0)
+    rt_store_f64(vw_cam, 1, 8.0)
+    rt_store_f64(vw_cam, 2, 32000.0)
+    rt_store_f64(vw_cam, 3, 0.0)
+    rt_store_f64(vw_cam, 4, 0.0)
+    rt_store_f64(vw_cam, 5, 1.0)
+    rt_store_f64(vw_cam, 6, 320.0)
+    bind vw_stats: i64 = rt_heap_alloc(48)
+    bind vis_r: i64 = virtual_world.vw_cull_world(vw, vw_cam, 0.707, 1080.0, 0.577, vw_stats)
+    bind culled_n: i64 = rt_load_i64(vw_stats, 1)
+    bind xf_a: i64 = math3d.fbuf_new(5)
+    bind xf_b: i64 = math3d.fbuf_new(5)
+    virtual_world.vw_eval_shape_transform(vw, 500, 500, 12, 99, xf_a)
+    virtual_world.vw_eval_shape_transform(vw, 500, 500, 12, 99, xf_b)
+    bind det_ok: bool = math3d.abs_f64(rt_load_f64(xf_a, 0) - rt_load_f64(xf_b, 0)) < 0.0001
+    math3d.fbuf_free(xf_a)
+    math3d.fbuf_free(xf_b)
+    math3d.fbuf_free(vw_cam)
+    rt_heap_free(vw_stats)
+    virtual_world.vw_free(vw)
+    bind s_se: f64 = virtual_world.sdf_superellipsoid(0.0, 0.0, 0.0, 1.0, 1.0, 1.0)
+    bind s_bc: f64 = virtual_world.sdf_beveled_cube(0.0, 0.0, 0.0, 1.0, 0.1)
+    bind s_oc: f64 = virtual_world.sdf_octahedron(0.0, 0.0, 0.0, 1.0)
+    bind s_hx: f64 = virtual_world.sdf_hex_prism(0.0, 0.0, 0.0, 1.0, 1.0)
+    bind s_ar: f64 = virtual_world.sdf_arch_portal(0.0, 0.2, 0.0, 2.0, 3.0, 1.0, 0.5)
+    bind s_gr: f64 = virtual_world.sdf_gear(0.5, 0.0, 0.0, 1.0, 12.0, 0.2, 0.1)
+    bind s_dm: f64 = virtual_world.sdf_dome_shell(0.0, 1.0, 0.0, 1.0, 0.05)
+    bind s_tt: f64 = virtual_world.sdf_twisted_torus(1.0, 0.0, 0.0, 1.0, 0.2, 6.0)
+    bind shapes_ok: bool = s_se < 0.0 and s_bc < 0.0 and s_oc < 0.0 and s_hx < 0.0 and s_ar > 0.0 and s_gr < 0.0 and s_dm < 0.0 and s_tt < 0.0
+    when vw_tot != 3000000000000 or vw_mem != 64 or vis_r <= 0 or culled_n < 2999000000000 or det_ok == false or shapes_ok == false
+        println_text("FAIL virtual_world_3t")
+        fails += 1
+
     when fails == 0
-        println_text("ALL_18_GAME3D_CHECKS_PASS")
+        println_text("ALL_19_GAME3D_CHECKS_PASS")
     give fails
 "#;
     let (ec, stdout) = compile_and_run_game3d("game3d_verify", "tests/game3d_verify.cxw", driver);
     assert_eq!(ec, 0, "game3d_verify failed with exit {}:\n{}", ec, stdout);
-    assert!(stdout.contains("ALL_18_GAME3D_CHECKS_PASS"), "stdout:\n{}", stdout);
+    assert!(stdout.contains("ALL_19_GAME3D_CHECKS_PASS"), "stdout:\n{}", stdout);
 }

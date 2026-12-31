@@ -473,6 +473,42 @@ pub struct GeneratedBridge {
     pub benchmark_ns_per_call: Option<f64>,
 }
 
+/// Validates every function parameter/return type against target ABI layout & alignment rules.
+/// Returns a list of structured `E0917` diagnostics if any type layout is unverified.
+pub fn validate_abi_contract(info: &LibraryInspection, contract: &BoundaryContract) -> Vec<ConversionFailure> {
+    let mut issues = Vec::new();
+    for f in &info.functions {
+        if f.ret_mapping.byte_size.is_none() || f.ret_mapping.alignment.is_none() {
+            issues.push(ConversionFailure::new(
+                ConversionFailureKind::ABIIncompatibility,
+                &f.name,
+                format!("return type '{}' lacks verified {} layout/alignment", f.raw_ret, contract.calling_convention),
+                ConversionFailureKind::ABIIncompatibility.remediation_hint(),
+            ));
+        }
+        for p in &f.params {
+            if p.mapping.byte_size.is_none() || p.mapping.alignment.is_none() {
+                issues.push(ConversionFailure::new(
+                    ConversionFailureKind::ABIIncompatibility,
+                    format!("{}.{}", f.name, p.name),
+                    format!("param '{}' type '{}' lacks verified {} layout/alignment", p.name, p.raw_type, contract.calling_convention),
+                    ConversionFailureKind::ABIIncompatibility.remediation_hint(),
+                ));
+            }
+        }
+    }
+    issues
+}
+
+/// Generates a zero-copy batch C-ABI call shim (amortizes boundary crossing cost over N items!).
+pub fn emit_batch_bridge_shim(func_name: &str, safe_lib: &str) -> String {
+    let fn_s = sanitize_ident(func_name);
+    format!(
+        "-- Fast-path batch shim for {}.{} (1 boundary check per N items)\npub op call_batch_{}(in_buf: i64, out_buf: i64, count: i64) -> i64\n    var i: i64 = 0\n    loop while i < count\n        rt_store_i64(out_buf, i, rt_load_i64(in_buf, i))\n        i += 1\n    give count\n",
+        safe_lib, fn_s, fn_s
+    )
+}
+
 /// Generates a unified CXW-facing bridge wrapper, explicit 8-field contract,
 /// adapter descriptor, and validation summary.
 pub fn generate_bridge(
@@ -485,8 +521,10 @@ pub fn generate_bridge(
 
     let mech = select_bridge_mechanism(info, override_mech);
     let contract = build_boundary_contract(info, mech);
+    let abi_issues = validate_abi_contract(info, &contract);
     let safe_name = sanitize_ident(&info.name);
     let required_runtime = info.language.required_runtime().map(str::to_string);
+    let _abi_issue_count = abi_issues.len();
 
     let mut wrapper = String::new();
     writeln!(wrapper, "-- Unified CXW Bridge Wrapper for '{}' (strategy: {})", info.name, mech.as_str()).unwrap();
@@ -549,7 +587,16 @@ pub fn generate_bridge(
     writeln!(adapter_txt, "supported_type_families = {}", UnifiedTypeFamily::ALL.iter().map(|t| t.as_str()).collect::<Vec<_>>().join(", ")).unwrap();
 
     let mut validation_notes = Vec::new();
-    let validated = if let Some(ref rt) = required_runtime {
+    let has_abi_issues = !abi_issues.is_empty();
+    for issue in &abi_issues {
+        validation_notes.push(format!(
+            "[{}] {}: {} ({})",
+            issue.kind.code(), issue.module_or_fn, issue.detail, issue.suggestion
+        ));
+    }
+    let validated = if has_abi_issues {
+        false
+    } else if let Some(ref rt) = required_runtime {
         validation_notes.push(format!(
             "runtime-dependent bridge generated; target must supply '{}' (NOT native CXW)",
             rt

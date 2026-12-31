@@ -36,15 +36,16 @@ pub fn optimize_module(module: &mut IrModule) -> OptStats {
         let mut changed = 0usize;
         for func in &mut module.functions {
             let f = constant_fold(func);
+            let fl = forward_local_loads(func);
             let c = cse_local(func);
             let (cfg, rm) = simplify_cfg(func);
             let d = eliminate_dead_code(func);
             stats.constants_folded += f;
-            stats.cse_eliminated += c;
+            stats.cse_eliminated += c + fl;
             stats.cfg_simplified += cfg;
             stats.blocks_removed += rm;
             stats.dead_removed += d;
-            changed += f + c + cfg + rm + d;
+            changed += f + fl + c + cfg + rm + d;
         }
         if changed == 0 {
             break;
@@ -52,6 +53,69 @@ pub fn optimize_module(module: &mut IrModule) -> OptStats {
     }
 
     stats
+}
+
+/// Forwards local `Store { ptr, value }` directly to subsequent `Load { ptr }` in the same
+/// basic block for non-escaped `StackAlloc` slots (cuts redundant memory reads in hot loops).
+pub fn forward_local_loads(func: &mut IrFunction) -> usize {
+    let mut allocs: BTreeSet<ValueId> = BTreeSet::new();
+    let mut escaped: BTreeSet<ValueId> = BTreeSet::new();
+    for bb in &func.blocks {
+        for inst in &bb.insts {
+            if let (Some(d), IrOp::StackAlloc { .. }) = (inst.dst, &inst.op) {
+                allocs.insert(d);
+            }
+            match &inst.op {
+                IrOp::BorrowShared { src } | IrOp::BorrowMut { src } => {
+                    escaped.insert(*src);
+                }
+                IrOp::Call { args, .. } | IrOp::ExternCall { args, .. } => {
+                    for a in args {
+                        escaped.insert(*a);
+                    }
+                }
+                IrOp::Store { value, .. } => {
+                    escaped.insert(*value);
+                }
+                _ => {}
+            }
+        }
+    }
+
+    let mut forwarded = 0usize;
+    for bb in &mut func.blocks {
+        let mut known: BTreeMap<ValueId, ValueId> = BTreeMap::new();
+        for inst in &mut bb.insts {
+            match &inst.op {
+                IrOp::Store { ptr, value } => {
+                    if allocs.contains(ptr) && !escaped.contains(ptr) {
+                        known.insert(*ptr, *value);
+                    } else {
+                        known.clear();
+                    }
+                }
+                IrOp::Load { ptr } => {
+                    if let Some(&val) = known.get(ptr) {
+                        inst.op = IrOp::Copy(val);
+                        forwarded += 1;
+                    } else if allocs.contains(ptr) && !escaped.contains(ptr) {
+                        if let Some(d) = inst.dst {
+                            known.insert(*ptr, d);
+                        }
+                    }
+                }
+                IrOp::Call { .. }
+                | IrOp::ExternCall { .. }
+                | IrOp::LeaseAcquire { .. }
+                | IrOp::LeaseRelease { .. }
+                | IrOp::ArenaReset { .. } => {
+                    known.clear();
+                }
+                _ => {}
+            }
+        }
+    }
+    forwarded
 }
 
 /// Computes linear live intervals for every `ValueId` in a function (regalloc preparation).

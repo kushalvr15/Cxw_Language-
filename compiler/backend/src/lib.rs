@@ -704,15 +704,45 @@ impl X86Emitter {
             }
             IrOp::Load { ptr } => {
                 if let Some(loc) = dst_loc {
-                    self.load_val(locs[ptr], "%rax");
-                    writeln!(self.out, "    mov (%rax), %rax").unwrap();
-                    self.store_val("%rax", loc);
+                    if let Some(&backing) = alloc_slots.get(ptr) {
+                        match loc {
+                            ValueLoc::Xmm(xr) => {
+                                writeln!(self.out, "    movsd {}(%rbp), {}", backing, xr).unwrap();
+                            }
+                            ValueLoc::Reg(r) => {
+                                writeln!(self.out, "    mov {}(%rbp), {}", backing, r).unwrap();
+                            }
+                            ValueLoc::Stack(off) => {
+                                writeln!(self.out, "    mov {}(%rbp), %rax", backing).unwrap();
+                                writeln!(self.out, "    mov %rax, {}(%rbp)", off).unwrap();
+                            }
+                        }
+                    } else {
+                        self.load_val(locs[ptr], "%rax");
+                        writeln!(self.out, "    mov (%rax), %rax").unwrap();
+                        self.store_val("%rax", loc);
+                    }
                 }
             }
             IrOp::Store { ptr, value } => {
-                self.load_val(locs[ptr], "%rax");
-                self.load_val(locs[value], "%rcx");
-                writeln!(self.out, "    mov %rcx, (%rax)").unwrap();
+                if let Some(&backing) = alloc_slots.get(ptr) {
+                    match locs[value] {
+                        ValueLoc::Xmm(xr) => {
+                            writeln!(self.out, "    movsd {}, {}(%rbp)", xr, backing).unwrap();
+                        }
+                        ValueLoc::Reg(r) => {
+                            writeln!(self.out, "    mov {}, {}(%rbp)", r, backing).unwrap();
+                        }
+                        ValueLoc::Stack(off) => {
+                            writeln!(self.out, "    mov {}(%rbp), %rax", off).unwrap();
+                            writeln!(self.out, "    mov %rax, {}(%rbp)", backing).unwrap();
+                        }
+                    }
+                } else {
+                    self.load_val(locs[ptr], "%rax");
+                    self.load_val(locs[value], "%rcx");
+                    writeln!(self.out, "    mov %rcx, (%rax)").unwrap();
+                }
             }
             IrOp::BorrowShared { src } | IrOp::BorrowMut { src } => {
                 if let Some(loc) = dst_loc {
