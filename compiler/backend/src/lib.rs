@@ -248,18 +248,36 @@ pub fn emit_assembly(module: &IrModule, target: TargetTriple, debug_info: bool) 
     }
 }
 
-/// Fast single-pass x86-64 peephole pass eliminating redundant back-to-back moves & zero loads.
+/// Fast single-pass x86-64 peephole pass eliminating redundant back-to-back moves,
+/// zero loads, oversized 32-bit movabs encodings, and dead jumps to the next label.
 fn peephole_x86(asm: &str) -> String {
     let lines: Vec<&str> = asm.lines().collect();
     let mut out = String::with_capacity(asm.len());
     let mut prev_mov: Option<(&str, &str, &str)> = None; // (op, src, dst)
-    for line in lines {
+    for (idx, &line) in lines.iter().enumerate() {
         let t = line.trim();
         if t.starts_with('.') || t.starts_with('#') || t.is_empty() || t.ends_with(':') {
             prev_mov = None;
             out.push_str(line);
             out.push('\n');
             continue;
+        }
+        // Drop dead `jmp .Lfoo` immediately followed by `.Lfoo:`
+        if let Some(target) = t.strip_prefix("jmp ") {
+            let tgt = target.trim();
+            let mut next_i = idx + 1;
+            while next_i < lines.len() && lines[next_i].trim().is_empty() {
+                next_i += 1;
+            }
+            if next_i < lines.len() {
+                let nt = lines[next_i].trim();
+                if let Some(lbl) = nt.strip_suffix(':') {
+                    if lbl == tgt {
+                        prev_mov = None;
+                        continue;
+                    }
+                }
+            }
         }
         let mut drop_line = false;
         let mut cur_mov = None;
@@ -284,6 +302,19 @@ fn peephole_x86(asm: &str) -> String {
                 out.push_str(rest);
                 out.push_str(", ");
                 out.push_str(rest);
+                out.push('\n');
+                prev_mov = None;
+            } else if let Some(rest) = t.strip_prefix("movabs $") {
+                if let Some((imm_s, dst)) = rest.split_once(", ") {
+                    if let Ok(v) = imm_s.parse::<u64>() {
+                        if v <= u32::MAX as u64 {
+                            writeln!(out, "    mov ${}, {}", v, dst).unwrap();
+                            prev_mov = None;
+                            continue;
+                        }
+                    }
+                }
+                out.push_str(line);
                 out.push('\n');
                 prev_mov = None;
             } else {
@@ -533,18 +564,150 @@ impl X86Emitter {
             }
         }
 
+        // Precompute single-def i32 constants and use counts for safe immediate folding & Cmp+CondBr fusion.
+        let mut def_counts: BTreeMap<ValueId, usize> = BTreeMap::new();
+        let mut use_counts: BTreeMap<ValueId, usize> = BTreeMap::new();
+        let mut raw_const_i32: BTreeMap<ValueId, i32> = BTreeMap::new();
+        for (vid, _, _) in &func.params {
+            *def_counts.entry(*vid).or_insert(0) += 1;
+        }
+        for bb in &func.blocks {
+            for inst in &bb.insts {
+                if let Some(d) = inst.dst {
+                    *def_counts.entry(d).or_insert(0) += 1;
+                    if let IrOp::ConstInt(n) = &inst.op {
+                        let v = *n as i64;
+                        if v > i32::MIN as i64 && v <= i32::MAX as i64 && !val_types.get(&d).is_some_and(IrType::is_float) {
+                            raw_const_i32.insert(d, v as i32);
+                        }
+                    }
+                }
+                for opnd in inst.op.operands() {
+                    *use_counts.entry(opnd).or_insert(0) += 1;
+                }
+            }
+            for opnd in bb.terminator.operands() {
+                *use_counts.entry(opnd).or_insert(0) += 1;
+            }
+        }
+        let const_i32: BTreeMap<ValueId, i32> = raw_const_i32
+            .into_iter()
+            .filter(|(vid, _)| def_counts.get(vid).copied().unwrap_or(0) == 1)
+            .collect();
+        // Count uses that CANNOT be folded as an immediate operand (so dead ConstInts can be skipped).
+        let mut non_imm_uses: BTreeMap<ValueId, usize> = BTreeMap::new();
+        for bb in &func.blocks {
+            for inst in &bb.insts {
+                let foldable_rhs = match &inst.op {
+                    IrOp::BinOp { op, lhs, rhs } if !val_types.get(lhs).is_some_and(IrType::is_float) => {
+                        if matches!(
+                            op,
+                            IrBinOp::Add
+                                | IrBinOp::Sub
+                                | IrBinOp::Eq
+                                | IrBinOp::NotEq
+                                | IrBinOp::Lt
+                                | IrBinOp::LtEq
+                                | IrBinOp::Gt
+                                | IrBinOp::GtEq
+                        ) && const_i32.contains_key(rhs)
+                        {
+                            Some(*rhs)
+                        } else {
+                            None
+                        }
+                    }
+                    _ => None,
+                };
+                for opnd in inst.op.operands() {
+                    if foldable_rhs == Some(opnd) {
+                        continue;
+                    }
+                    *non_imm_uses.entry(opnd).or_insert(0) += 1;
+                }
+            }
+            for opnd in bb.terminator.operands() {
+                *non_imm_uses.entry(opnd).or_insert(0) += 1;
+            }
+        }
+
         let ret_is_float = func.ret_ty.is_float();
         for bb in &func.blocks {
             writeln!(self.out, ".L{}_bb{}:", sym, bb.id.0).unwrap();
-            for inst in &bb.insts {
-                self.emit_inst(&sym, inst, &ra.value_loc, &ra.stack_alloc_slots, &val_types);
+            let mut fused_cmp: Option<(IrBinOp, ValueId, ValueId, BlockId, BlockId)> = None;
+            if let Terminator::CondBr { cond, then_bb, else_bb } = &bb.terminator {
+                if use_counts.get(cond).copied().unwrap_or(0) == 1 {
+                    if let Some(last) = bb.insts.last() {
+                        if last.dst == Some(*cond) {
+                            if let IrOp::BinOp { op, lhs, rhs } = &last.op {
+                                if !val_types.get(lhs).is_some_and(IrType::is_float)
+                                    && matches!(
+                                        op,
+                                        IrBinOp::Eq
+                                            | IrBinOp::NotEq
+                                            | IrBinOp::Lt
+                                            | IrBinOp::LtEq
+                                            | IrBinOp::Gt
+                                            | IrBinOp::GtEq
+                                    )
+                                {
+                                    fused_cmp = Some((*op, *lhs, *rhs, *then_bb, *else_bb));
+                                }
+                            }
+                        }
+                    }
+                }
             }
-            self.emit_terminator(&sym, &bb.terminator, &ra.value_loc, &ra.used_callee_saved, ret_is_float);
+            let emit_count = if fused_cmp.is_some() {
+                bb.insts.len() - 1
+            } else {
+                bb.insts.len()
+            };
+            for inst in &bb.insts[..emit_count] {
+                self.emit_inst(
+                    &sym,
+                    inst,
+                    &ra.value_loc,
+                    &ra.stack_alloc_slots,
+                    &val_types,
+                    &const_i32,
+                    &non_imm_uses,
+                );
+            }
+            if let Some((op, lhs, rhs, then_bb, else_bb)) = fused_cmp {
+                let cc = match op {
+                    IrBinOp::Eq => "e",
+                    IrBinOp::NotEq => "ne",
+                    IrBinOp::Lt => "l",
+                    IrBinOp::LtEq => "le",
+                    IrBinOp::Gt => "g",
+                    IrBinOp::GtEq => "ge",
+                    _ => unreachable!(),
+                };
+                let lloc = ra.value_loc[&lhs];
+                if let Some(&imm) = const_i32.get(&rhs) {
+                    match lloc {
+                        ValueLoc::Reg(lr) => writeln!(self.out, "    cmp ${}, {}", imm, lr).unwrap(),
+                        _ => {
+                            self.load_val(lloc, "%rax");
+                            writeln!(self.out, "    cmp ${}, %rax", imm).unwrap();
+                        }
+                    }
+                } else {
+                    self.load_val(lloc, "%rax");
+                    writeln!(self.out, "    cmp {}, %rax", Self::loc_str(ra.value_loc[&rhs])).unwrap();
+                }
+                writeln!(self.out, "    j{} .L{}_bb{}", cc, sym, then_bb.0).unwrap();
+                writeln!(self.out, "    jmp .L{}_bb{}", sym, else_bb.0).unwrap();
+            } else {
+                self.emit_terminator(&sym, &bb.terminator, &ra.value_loc, &ra.used_callee_saved, ret_is_float);
+            }
         }
 
         writeln!(self.out).unwrap();
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn emit_inst(
         &mut self,
         fn_sym: &str,
@@ -552,6 +715,8 @@ impl X86Emitter {
         locs: &BTreeMap<ValueId, ValueLoc>,
         alloc_slots: &BTreeMap<ValueId, i64>,
         val_types: &BTreeMap<ValueId, IrType>,
+        const_i32: &BTreeMap<ValueId, i32>,
+        non_imm_uses: &BTreeMap<ValueId, usize>,
     ) {
         let _ = fn_sym;
         let dst_loc = inst.dst.and_then(|d| locs.get(&d).copied());
@@ -564,7 +729,10 @@ impl X86Emitter {
 
         match &inst.op {
             IrOp::ConstInt(n) => {
-                if let Some(loc) = dst_loc {
+                if let (Some(dst), Some(loc)) = (inst.dst, dst_loc) {
+                    if const_i32.contains_key(&dst) && non_imm_uses.get(&dst).copied().unwrap_or(0) == 0 {
+                        return;
+                    }
                     let v = *n as i64;
                     if v == 0 {
                         match loc {
@@ -850,9 +1018,62 @@ impl X86Emitter {
                         return;
                     }
 
-                    // Fast register-to-register path when dst is a register and lhs is already in it.
+                    // Fast immediate & register-to-register path for integer BinOps.
                     let lloc = locs[lhs];
                     let rloc = locs[rhs];
+                    if let Some(&imm) = const_i32.get(rhs) {
+                        match op {
+                            IrBinOp::Add => {
+                                if let (ValueLoc::Reg(lr), ValueLoc::Reg(dr)) = (lloc, loc) {
+                                    writeln!(self.out, "    lea {}({}), {}", imm, lr, dr).unwrap();
+                                    return;
+                                }
+                                self.load_val(lloc, "%rax");
+                                writeln!(self.out, "    add ${}, %rax", imm).unwrap();
+                                self.store_val("%rax", loc);
+                                return;
+                            }
+                            IrBinOp::Sub => {
+                                let neg_imm = -imm;
+                                if let (ValueLoc::Reg(lr), ValueLoc::Reg(dr)) = (lloc, loc) {
+                                    writeln!(self.out, "    lea {}({}), {}", neg_imm, lr, dr).unwrap();
+                                    return;
+                                }
+                                self.load_val(lloc, "%rax");
+                                writeln!(self.out, "    sub ${}, %rax", imm).unwrap();
+                                self.store_val("%rax", loc);
+                                return;
+                            }
+                            IrBinOp::Eq
+                            | IrBinOp::NotEq
+                            | IrBinOp::Lt
+                            | IrBinOp::LtEq
+                            | IrBinOp::Gt
+                            | IrBinOp::GtEq => {
+                                let cc = match op {
+                                    IrBinOp::Eq => "e",
+                                    IrBinOp::NotEq => "ne",
+                                    IrBinOp::Lt => "l",
+                                    IrBinOp::LtEq => "le",
+                                    IrBinOp::Gt => "g",
+                                    IrBinOp::GtEq => "ge",
+                                    _ => unreachable!(),
+                                };
+                                match lloc {
+                                    ValueLoc::Reg(lr) => writeln!(self.out, "    cmp ${}, {}", imm, lr).unwrap(),
+                                    _ => {
+                                        self.load_val(lloc, "%rax");
+                                        writeln!(self.out, "    cmp ${}, %rax", imm).unwrap();
+                                    }
+                                }
+                                writeln!(self.out, "    set{} %al", cc).unwrap();
+                                writeln!(self.out, "    movzbq %al, %rax").unwrap();
+                                self.store_val("%rax", loc);
+                                return;
+                            }
+                            _ => {}
+                        }
+                    }
                     match (op, loc) {
                         (IrBinOp::Add, ValueLoc::Reg(dr)) if lloc == loc && rloc != loc => {
                             writeln!(self.out, "    add {}, {}", Self::loc_str(rloc), dr).unwrap();

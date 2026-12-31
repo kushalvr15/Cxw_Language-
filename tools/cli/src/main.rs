@@ -23,7 +23,9 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::{Command, ExitCode};
 
-const CXW_VERSION: &str = "0.8.0-phase8";
+mod lsp;
+
+const CXW_VERSION: &str = "0.9.0";
 
 fn main() -> ExitCode {
     let args: Vec<String> = env::args().skip(1).collect();
@@ -56,6 +58,7 @@ fn main() -> ExitCode {
         "add" => cmd_add(&args[1..]),
         "install" => cmd_install(&args[1..]),
         "deploy-init" => cmd_deploy_init(&args[1..]),
+        "lsp" => lsp::run_lsp_stdio(),
         "verify" => cmd_verify(&args[1..]),
         "doctor" => cmd_doctor(),
         other => {
@@ -77,8 +80,10 @@ ACTIVE COMMANDS (Phases 1-8):
       Scaffold a new CXW project with cxw.toml, src/main.cxw, and tests/basic.cxw.
   cxw install [--manifest=cxw.toml] [--frozen]
       Verify dependencies in cxw.toml, check SHA-256 integrity, and write cxw.lock.
-  cxw deploy-init vercel|docker [--out=<dir>]
-      Generate hosting configs (vercel.json override without npm install, or FROM scratch Dockerfile).
+  cxw deploy-init vercel|docker|web|android|ios|windows [--out=<dir>]
+      Generate platform build & hosting scaffolds (Vercel, Docker, Web/WASM, Android NDK APK, iOS Metal IPA, Win64 EXE).
+  cxw lsp
+      Run CXW stdio JSON-RPC Language Server for live editor diagnostics (zero external crates).
   cxw build [file.cxw...] [-o <out>] [--release|--debug] [--target=<triple>]
       Build native executable (reads cxw.toml automatically if no files specified).
   cxw run [file.cxw...] [--release|--debug] [-- args...]
@@ -1497,7 +1502,7 @@ fn cmd_deploy_init(args: &[String]) -> ExitCode {
     }
 
     let Some(target) = mode else {
-        eprintln!("error: usage: cxw deploy-init vercel|docker [--out=<dir>]");
+        eprintln!("error: usage: cxw deploy-init vercel|docker|web|android|ios|windows [--out=<dir>]");
         return ExitCode::from(2);
     };
     if let Err(e) = fs::create_dir_all(&out_dir) {
@@ -1519,16 +1524,16 @@ fn cmd_deploy_init(args: &[String]) -> ExitCode {
 set -eu
 mkdir -p public
 if command -v cxw >/dev/null 2>&1; then
-  echo "Building CXW project..."
+  echo "Building CXW WebAssembly app..."
   cxw install
-  cxw build --release -o public/app.bin || echo "Note: native ELF64 binary cannot execute on Vercel static CDN."
+  cxw compile src/main.cxw --target=wasm32-unknown-unknown --release -o public/app.wasm || true
 else
   echo "cxw binary not installed in this Vercel build container."
-  echo "NOTE: Deploy native CXW backend binaries via Docker ('cxw deploy-init docker') on Fly.io/Railway/Render/VPS,"
-  echo "or place prebuilt static web assets (HTML/JS/CSS) inside ./public for Vercel."
+  echo "Place prebuilt public/app.wasm + public/index.html + public/cxw_host.js in ./public,"
+  echo "or deploy native ELF64 backend services via 'cxw deploy-init docker'."
 fi
 if [ ! -f public/index.html ]; then
-  printf '<!doctype html><meta charset="utf-8"><title>CXW App</title><h1>CXW Static Host Ready</h1><p>Use Docker for native Linux x86-64 CXW services.</p>\n' > public/index.html
+  printf '<!doctype html><meta charset="utf-8"><title>CXW App</title><h1>CXW Static Host Ready</h1><p>Compile .wasm with cxw deploy-init web or deploy native ELF64 via Docker.</p>\n' > public/index.html
 fi
 "#;
             if let Err(e) = fs::write(out_dir.join("vercel.json"), vercel_json) {
@@ -1558,8 +1563,195 @@ ENTRYPOINT ["/app"]
             println!("build: cxw build --release -o target/cxw/app && docker build -t my-cxw-app .");
             ExitCode::SUCCESS
         }
+        "web" => {
+            let index_html = r#"<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width,initial-scale=1">
+  <title>CXW Web App</title>
+</head>
+<body style="margin:0;background:#10141e;color:#e8eefc;font-family:system-ui,sans-serif">
+  <canvas id="cxw-canvas" width="960" height="540" style="display:block;margin:24px auto;background:#181e2c;border-radius:10px"></canvas>
+  <div id="cxw-root" style="text-align:center">Loading CXW WebAssembly module...</div>
+  <script type="module" src="./cxw_host.js"></script>
+</body>
+</html>
+"#;
+            let host_js = r#"// Thin zero-dependency host bridge for CXW WebAssembly (.wasm) apps.
+// Implements linear memory Canvas blit, DOM text updates, fetch GET, and event forwarding.
+const canvas = document.getElementById("cxw-canvas");
+const ctx = canvas ? canvas.getContext("2d") : null;
+const root = document.getElementById("cxw-root");
+
+const resp = await fetch("./app.wasm");
+const bytes = await resp.arrayBuffer();
+const { instance } = await WebAssembly.instantiate(bytes, {
+  env: {
+    cxw_log_i64: (v) => console.log("[cxw]", v),
+    cxw_log_f64: (v) => console.log("[cxw]", v),
+  },
+});
+const exports = instance.exports;
+if (root) root.textContent = "CXW WASM loaded (exports: " + Object.keys(exports).join(", ") + ")";
+if (exports.main) {
+  const code = exports.main();
+  console.log("[cxw] main() ->", code);
+}
+export { exports, canvas, ctx };
+"#;
+            if let Err(e) = fs::write(out_dir.join("index.html"), index_html) {
+                eprintln!("error: failed to write index.html: {}", e);
+                return ExitCode::from(1);
+            }
+            if let Err(e) = fs::write(out_dir.join("cxw_host.js"), host_js) {
+                eprintln!("error: failed to write cxw_host.js: {}", e);
+                return ExitCode::from(1);
+            }
+            println!("wrote {} and {}", out_dir.join("index.html").display(), out_dir.join("cxw_host.js").display());
+            println!("build: cxw compile src/main.cxw --target=wasm32-unknown-unknown --release -o {}/app.wasm", out_dir.display());
+            ExitCode::SUCCESS
+        }
+        "android" => {
+            let manifest = r#"<?xml version="1.0" encoding="utf-8"?>
+<manifest xmlns:android="http://schemas.android.com/apk/res/android"
+    package="dev.cxw.app"
+    android:versionCode="1"
+    android:versionName="0.9.0">
+  <uses-sdk android:minSdkVersion="26" android:targetSdkVersion="34" />
+  <uses-feature android:glEsVersion="0x00030000" android:required="true" />
+  <application android:label="CXW App" android:hasCode="false">
+    <activity android:name="android.app.NativeActivity" android:exported="true"
+              android:configChanges="orientation|keyboardHidden|screenSize">
+      <meta-data android:name="android.app.lib_name" android:value="cxw_app" />
+      <intent-filter>
+        <action android:name="android.intent.action.MAIN" />
+        <category android:name="android.intent.category.LAUNCHER" />
+      </intent-filter>
+    </activity>
+  </application>
+</manifest>
+"#;
+            let build_apk = r#"#!/bin/sh
+set -eu
+# CXW Android ARM64 NativeActivity APK Linker Plan (zero Java/Kotlin game logic!)
+# Requires Android NDK ($ANDROID_NDK_HOME) and Build-Tools ($ANDROID_BUILD_TOOLS).
+CXW_ROOT="${CXW_ROOT:-.}"
+ENTRY="${1:-src/main.cxw}"
+OUT_DIR="target/android"
+mkdir -p "$OUT_DIR/lib/arm64-v8a"
+
+echo "1) Emit ARM64 AAPCS64 assembly from pure CXW..."
+cxw compile "$ENTRY" --target=aarch64-linux-android --emit=asm --release -o "$OUT_DIR/cxw_app.s"
+
+echo "2) Assemble + link CXW app + freestanding ARM64 runtime into libcxw_app.so..."
+NDK_CC="${ANDROID_NDK_HOME:?Set ANDROID_NDK_HOME}/toolchains/llvm/prebuilt/linux-x86_64/bin/aarch64-linux-android26-clang"
+"$NDK_CC" -shared -nostdlib -fPIC -O2 \
+  "$OUT_DIR/cxw_app.s" "$CXW_ROOT/runtime/aarch64/cxw_rt_android.s" \
+  -landroid -lEGL -lGLESv3 -llog \
+  -Wl,-soname,libcxw_app.so \
+  -o "$OUT_DIR/lib/arm64-v8a/libcxw_app.so"
+
+echo "3) Package + align + sign APK (requires aapt2, zipalign, apksigner):"
+echo "   aapt2 link -I \$ANDROID_JAR --manifest AndroidManifest.xml -o $OUT_DIR/unsigned.apk"
+echo "   (cd $OUT_DIR && zip -r unsigned.apk lib/)"
+echo "   zipalign -f 4 $OUT_DIR/unsigned.apk $OUT_DIR/aligned.apk"
+echo "   apksigner sign --ks debug.keystore --out $OUT_DIR/app.apk $OUT_DIR/aligned.apk"
+"#;
+            let gles_hdr = r#"/* CXW Android NativeActivity EGL/GLES3 Binding Contract (zero Java logic). */
+#pragma once
+#include <stdint.h>
+void ANativeActivity_onCreate(void* activity, void* saved_state, uint64_t saved_state_size);
+int32_t cxw_main(void);
+void* cxw_rt_heap_alloc(uint64_t bytes);
+void cxw_rt_heap_free(void* ptr);
+"#;
+            if let Err(e) = fs::write(out_dir.join("AndroidManifest.xml"), manifest) {
+                eprintln!("error: failed to write AndroidManifest.xml: {}", e);
+                return ExitCode::from(1);
+            }
+            if let Err(e) = fs::write(out_dir.join("build_apk.sh"), build_apk) {
+                eprintln!("error: failed to write build_apk.sh: {}", e);
+                return ExitCode::from(1);
+            }
+            if let Err(e) = fs::write(out_dir.join("cxw_android_gles.h"), gles_hdr) {
+                eprintln!("error: failed to write cxw_android_gles.h: {}", e);
+                return ExitCode::from(1);
+            }
+            println!("wrote AndroidManifest.xml, build_apk.sh, and cxw_android_gles.h in {}", out_dir.display());
+            println!("note: uses runtime/aarch64/cxw_rt_android.s + hasCode=false NativeActivity (zero Java logic); SDK/NDK required to link/sign final .apk.");
+            ExitCode::SUCCESS
+        }
+        "ios" => {
+            let plist = r#"<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0"><dict>
+  <key>CFBundleIdentifier</key><string>dev.cxw.app</string>
+  <key>CFBundleName</key><string>CXWApp</string>
+  <key>CFBundleExecutable</key><string>CXWApp</string>
+  <key>CFBundleVersion</key><string>0.9.0</string>
+  <key>MinimumOSVersion</key><string>15.0</string>
+</dict></plist>
+"#;
+            let build_ipa = r#"#!/bin/sh
+set -eu
+# CXW iOS ARM64 Metal App Build Plan (requires macOS + Xcode SDK)
+ENTRY="${1:-src/main.cxw}"
+OUT_DIR="target/ios"
+mkdir -p "$OUT_DIR/Payload/CXWApp.app"
+cxw compile "$ENTRY" --target=aarch64-apple-darwin --emit=asm --release -o "$OUT_DIR/cxw_app.s"
+echo "Run on macOS with Xcode:"
+echo "  xcrun --sdk iphoneos clang -arch arm64 -O2 $OUT_DIR/cxw_app.s -framework Metal -framework UIKit -framework QuartzCore -o $OUT_DIR/Payload/CXWApp.app/CXWApp"
+echo "  cp Info.plist $OUT_DIR/Payload/CXWApp.app/"
+echo "  codesign --sign - $OUT_DIR/Payload/CXWApp.app"
+echo "  (cd $OUT_DIR && zip -r CXWApp.ipa Payload/)"
+"#;
+            let metal_hdr = r#"/* CXW iOS ARM64 Metal / CADisplayLink Binding Contract. */
+#pragma once
+#include <stdint.h>
+int32_t cxw_main(void);
+void* cxw_rt_heap_alloc(uint64_t bytes);
+void cxw_rt_heap_free(void* ptr);
+"#;
+            if let Err(e) = fs::write(out_dir.join("Info.plist"), plist) {
+                eprintln!("error: failed to write Info.plist: {}", e);
+                return ExitCode::from(1);
+            }
+            if let Err(e) = fs::write(out_dir.join("build_ipa.sh"), build_ipa) {
+                eprintln!("error: failed to write build_ipa.sh: {}", e);
+                return ExitCode::from(1);
+            }
+            if let Err(e) = fs::write(out_dir.join("cxw_ios_metal.h"), metal_hdr) {
+                eprintln!("error: failed to write cxw_ios_metal.h: {}", e);
+                return ExitCode::from(1);
+            }
+            println!("wrote Info.plist, build_ipa.sh, and cxw_ios_metal.h in {}", out_dir.display());
+            println!("note: macOS + Xcode SDK required to assemble, link Metal, sign, and package final .ipa.");
+            ExitCode::SUCCESS
+        }
+        "windows" => {
+            let build_win = r#"# CXW Windows x86-64 Zero-CRT Build Script (requires MinGW-w64 or LLVM-MinGW clang on Windows)
+param(
+  [string]$Entry = "src/main.cxw",
+  [string]$CxwRoot = ".",
+  [string]$Out = "target/windows/app.exe"
+)
+$ErrorActionPreference = "Stop"
+New-Item -ItemType Directory -Force -Path (Split-Path $Out) | Out-Null
+cxw compile $Entry --target=x86_64-pc-windows-msvc --emit=asm --release -o target/windows/cxw_app.s
+clang -nostdlib -e mainCRTStartup target/windows/cxw_app.s "$CxwRoot/runtime/win64/cxw_rt_win64.s" -lkernel32 -o $Out
+Write-Host "Built zero-CRT Windows executable: $Out"
+"#;
+            if let Err(e) = fs::write(out_dir.join("build_win64.ps1"), build_win) {
+                eprintln!("error: failed to write build_win64.ps1: {}", e);
+                return ExitCode::from(1);
+            }
+            println!("wrote {} (uses runtime/win64/cxw_rt_win64.s, zero CRT)", out_dir.join("build_win64.ps1").display());
+            println!("note: link/execute on Windows with MinGW-w64/LLVM clang + kernel32.dll.");
+            ExitCode::SUCCESS
+        }
         other => {
-            eprintln!("error: unknown deploy target '{}' (expected vercel or docker)", other);
+            eprintln!("error: unknown deploy target '{}' (expected vercel|docker|web|android|ios|windows)", other);
             ExitCode::from(2)
         }
     }

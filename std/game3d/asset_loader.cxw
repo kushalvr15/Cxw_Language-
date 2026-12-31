@@ -148,3 +148,37 @@ pub op obj_parse_mesh(buf: i64, len: i64, max_verts: i64, max_indices: i64) -> i
     rt_heap_free(cursor)
     mesh.mesh_recompute_normals(m)
     give m
+
+-- ── Binary glTF 2.0 (.glb) Header & Chunk Helpers ─────────────────────────────
+
+pub op glb_read_u32_le(buf: i64, off: i64) -> i64
+    bind b0: i64 = rt_load_u8(buf, off + 0)
+    bind b1: i64 = rt_load_u8(buf, off + 1)
+    bind b2: i64 = rt_load_u8(buf, off + 2)
+    bind b3: i64 = rt_load_u8(buf, off + 3)
+    give b0 | (b1 << 8) | (b2 << 16) | (b3 << 24)
+
+-- Validates the 12-byte glTF binary magic ("glTF" = 0x46546C67) and version == 2
+pub op glb_is_valid(buf: i64, len: i64) -> bool
+    when len < 20
+        give false
+    give glb_read_u32_le(buf, 0) == 1179937895 and glb_read_u32_le(buf, 4) == 2
+
+pub op glb_version(buf: i64, len: i64) -> i64
+    when len < 8
+        give 0
+    give glb_read_u32_le(buf, 4)
+
+pub op glb_total_bytes(buf: i64, len: i64) -> i64
+    when len < 12
+        give 0
+    give glb_read_u32_le(buf, 8)
+
+-- Returns JSON chunk payload length if chunk[0] type == "JSON" (0x4E4F534A)
+pub op glb_json_chunk_len(buf: i64, len: i64) -> i64
+    when glb_is_valid(buf, len) == false
+        give 0
+    when glb_read_u32_le(buf, 16) != 1313821514
+        give 0
+    give glb_read_u32_le(buf, 12)
+

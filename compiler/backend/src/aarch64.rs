@@ -11,6 +11,24 @@ fn mangle_arm64(name: &str) -> String {
     format!("cxw_fn_{}", name.replace("::", "__").replace('.', "_"))
 }
 
+/// Emits an exact 64-bit immediate load into `reg` using AArch64 `movz` + `movk` chunks.
+fn emit_mov_imm64(out: &mut String, reg: &str, bits: u64) {
+    let h0 = bits & 0xFFFF;
+    let h1 = (bits >> 16) & 0xFFFF;
+    let h2 = (bits >> 32) & 0xFFFF;
+    let h3 = (bits >> 48) & 0xFFFF;
+    writeln!(out, "    movz {}, #{}, lsl #0", reg, h0).unwrap();
+    if h1 != 0 {
+        writeln!(out, "    movk {}, #{}, lsl #16", reg, h1).unwrap();
+    }
+    if h2 != 0 {
+        writeln!(out, "    movk {}, #{}, lsl #32", reg, h2).unwrap();
+    }
+    if h3 != 0 {
+        writeln!(out, "    movk {}, #{}, lsl #48", reg, h3).unwrap();
+    }
+}
+
 pub fn emit_aarch64_assembly(module: &IrModule, target_str: &str) -> (String, bool) {
     let mut out = String::new();
     let mut has_main = false;
@@ -38,6 +56,7 @@ pub fn emit_aarch64_assembly(module: &IrModule, target_str: &str) -> (String, bo
         writeln!(out, "{}:", sym).unwrap();
 
         let mut slots: BTreeMap<ValueId, i64> = BTreeMap::new();
+        let mut alloc_backing: BTreeMap<ValueId, i64> = BTreeMap::new();
         let mut val_types: BTreeMap<ValueId, IrType> = BTreeMap::new();
         let mut next_slot: i64 = 0;
         for (vid, _, ty) in &func.params {
@@ -51,6 +70,10 @@ pub fn emit_aarch64_assembly(module: &IrModule, target_str: &str) -> (String, bo
                     if !slots.contains_key(&d) {
                         next_slot += 1;
                         slots.insert(d, next_slot * 8);
+                    }
+                    if matches!(&inst.op, IrOp::StackAlloc { .. }) {
+                        next_slot += 1;
+                        alloc_backing.insert(d, next_slot * 8);
                     }
                     val_types.insert(d, inst.ty.clone());
                 }
@@ -86,7 +109,8 @@ pub fn emit_aarch64_assembly(module: &IrModule, target_str: &str) -> (String, bo
                 match &inst.op {
                     IrOp::ConstInt(n) => {
                         if let Some(off) = dst_off {
-                            writeln!(out, "    mov x9, #{}", (*n as i64) & 0xFFFF).unwrap();
+                            let bits = (*n as i64) as u64;
+                            emit_mov_imm64(&mut out, "x9", bits);
                             writeln!(out, "    str x9, [x29, #-{}]", off).unwrap();
                         }
                     }
@@ -96,17 +120,70 @@ pub fn emit_aarch64_assembly(module: &IrModule, target_str: &str) -> (String, bo
                             writeln!(out, "    str x9, [x29, #-{}]", off).unwrap();
                         }
                     }
+                    IrOp::ConstNone => {
+                        if let Some(off) = dst_off {
+                            writeln!(out, "    str xzr, [x29, #-{}]", off).unwrap();
+                        }
+                    }
                     IrOp::ConstFloat(raw) => {
                         if let Some(off) = dst_off {
                             let v = raw.replace('_', "").strip_suffix("f64").unwrap_or(raw).parse::<f64>().unwrap_or(0.0);
-                            writeln!(out, "    ldr x9, ={}", v.to_bits()).unwrap();
+                            emit_mov_imm64(&mut out, "x9", v.to_bits());
                             writeln!(out, "    str x9, [x29, #-{}]", off).unwrap();
                         }
                     }
-                    IrOp::Copy(src) => {
+                    IrOp::Copy(src) | IrOp::Move { src } => {
                         if let Some(off) = dst_off {
                             writeln!(out, "    ldr x9, [x29, #-{}]", slots[src]).unwrap();
                             writeln!(out, "    str x9, [x29, #-{}]", off).unwrap();
+                        }
+                    }
+                    IrOp::Cast { src, target } => {
+                        if let Some(off) = dst_off {
+                            let src_fp = val_types.get(src).is_some_and(IrType::is_float);
+                            let dst_fp = target.is_float();
+                            match (src_fp, dst_fp) {
+                                (false, true) => {
+                                    writeln!(out, "    ldr x9, [x29, #-{}]", slots[src]).unwrap();
+                                    writeln!(out, "    scvtf d0, x9").unwrap();
+                                    writeln!(out, "    str d0, [x29, #-{}]", off).unwrap();
+                                }
+                                (true, false) => {
+                                    writeln!(out, "    ldr d0, [x29, #-{}]", slots[src]).unwrap();
+                                    writeln!(out, "    fcvtzs x9, d0").unwrap();
+                                    writeln!(out, "    str x9, [x29, #-{}]", off).unwrap();
+                                }
+                                _ => {
+                                    writeln!(out, "    ldr x9, [x29, #-{}]", slots[src]).unwrap();
+                                    writeln!(out, "    str x9, [x29, #-{}]", off).unwrap();
+                                }
+                            }
+                        }
+                    }
+                    IrOp::StackAlloc { .. } => {
+                        if let (Some(dst), Some(off)) = (inst.dst, dst_off) {
+                            let backing = alloc_backing[&dst];
+                            writeln!(out, "    sub x9, x29, #{}", backing).unwrap();
+                            writeln!(out, "    str x9, [x29, #-{}]", off).unwrap();
+                        }
+                    }
+                    IrOp::Load { ptr } => {
+                        if let Some(off) = dst_off {
+                            writeln!(out, "    ldr x9, [x29, #-{}]", slots[ptr]).unwrap();
+                            writeln!(out, "    ldr x9, [x9]").unwrap();
+                            writeln!(out, "    str x9, [x29, #-{}]", off).unwrap();
+                        }
+                    }
+                    IrOp::Store { ptr, value } => {
+                        writeln!(out, "    ldr x9, [x29, #-{}]", slots[ptr]).unwrap();
+                        writeln!(out, "    ldr x10, [x29, #-{}]", slots[value]).unwrap();
+                        writeln!(out, "    str x10, [x9]").unwrap();
+                    }
+                    IrOp::HeapAlloc { .. } => {
+                        writeln!(out, "    mov x0, #64").unwrap();
+                        writeln!(out, "    bl cxw_rt_heap_alloc").unwrap();
+                        if let Some(off) = dst_off {
+                            writeln!(out, "    str x0, [x29, #-{}]", off).unwrap();
                         }
                     }
                     IrOp::BinOp { op, lhs, rhs } => {
@@ -187,6 +264,30 @@ pub fn emit_aarch64_assembly(module: &IrModule, target_str: &str) -> (String, bo
                             }
                         }
                         writeln!(out, "    bl {}", mangle_arm64(callee)).unwrap();
+                        if let Some(off) = dst_off {
+                            if inst.ty.is_float() {
+                                writeln!(out, "    str d0, [x29, #-{}]", off).unwrap();
+                            } else {
+                                writeln!(out, "    str x0, [x29, #-{}]", off).unwrap();
+                            }
+                        }
+                    }
+                    IrOp::ExternCall { callee, args, .. } => {
+                        let mut cgp = 0usize;
+                        let mut cfp = 0usize;
+                        for a in args {
+                            if val_types.get(a).is_some_and(IrType::is_float) {
+                                if cfp < 8 {
+                                    writeln!(out, "    ldr d{}, [x29, #-{}]", cfp, slots[a]).unwrap();
+                                    cfp += 1;
+                                }
+                            } else if cgp < 8 {
+                                writeln!(out, "    ldr x{}, [x29, #-{}]", cgp, slots[a]).unwrap();
+                                cgp += 1;
+                            }
+                        }
+                        let short = callee.rsplit("::").next().unwrap_or(callee);
+                        writeln!(out, "    bl {}", short).unwrap();
                         if let Some(off) = dst_off {
                             if inst.ty.is_float() {
                                 writeln!(out, "    str d0, [x29, #-{}]", off).unwrap();

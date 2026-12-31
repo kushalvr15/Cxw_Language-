@@ -1,11 +1,36 @@
--- CXW WebAssembly Standard Library (std.wasm.wasm)
+-- CXW WebAssembly & Browser Platform Library (std.wasm.wasm)
 -- Zero-dependency helpers for CXW modules compiled to WebAssembly (.wasm) for browsers,
 -- Vercel Edge, Cloudflare Workers, Deno, Bun, and Node.js:
 --   * Linear memory bump allocator & page-size calculations (64 KiB pages)
 --   * RGBA framebuffer blitter helpers (compatible with HTML5 Canvas ImageData)
---   * Host-JS shared command ring & low-CPU binary delta encoding helpers
+--   * Host-JS shared command ring for DOM updates, WebGPU draws, fetch HTTP, storage & audio
+--   * Browser event decoder tags (pointer, keyboard, resize, fetch-complete, animation frame)
 --   * Fixed-point coordinate packing (reduces server-to-browser bandwidth)
 unit std.wasm.wasm
+
+-- Host Command Ring Opcodes (written by CXW .wasm, executed in thin cxw_host.js shim)
+pub const CMD_NOP: i64 = 0
+pub const CMD_DOM_SET_TEXT: i64 = 1
+pub const CMD_DOM_SET_ATTR: i64 = 2
+pub const CMD_DOM_SET_STYLE: i64 = 3
+pub const CMD_CANVAS_BLIT: i64 = 4
+pub const CMD_WEBGPU_SUBMIT: i64 = 5
+pub const CMD_FETCH_GET: i64 = 6
+pub const CMD_FETCH_POST: i64 = 7
+pub const CMD_STORAGE_SET: i64 = 8
+pub const CMD_AUDIO_PLAY: i64 = 9
+pub const CMD_REQUEST_FRAME: i64 = 10
+
+-- Browser Input / Lifecycle Event Tags (sent by cxw_host.js into CXW .wasm)
+pub const EVT_NONE: i64 = 0
+pub const EVT_POINTER_DOWN: i64 = 1
+pub const EVT_POINTER_MOVE: i64 = 2
+pub const EVT_POINTER_UP: i64 = 3
+pub const EVT_KEY_DOWN: i64 = 4
+pub const EVT_KEY_UP: i64 = 5
+pub const EVT_RESIZE: i64 = 6
+pub const EVT_FRAME_TICK: i64 = 7
+pub const EVT_FETCH_DONE: i64 = 8
 
 pub op page_bytes() -> i64
     give 65536
@@ -37,6 +62,44 @@ pub op bump_alloc(hdr: i64, size: i64, align: i64) -> i64
 pub op bump_reset(hdr: i64) -> ()
     rt_store_i64(hdr, 1, 0)
 
+-- Command Ring Header (3 x i64 = 24B): [0]=data_ptr (entries x 4 x i64), [1]=count, [2]=max_entries
+pub op cmd_ring_init(ring: i64, data_ptr: i64, max_entries: i64) -> ()
+    rt_store_i64(ring, 0, data_ptr)
+    rt_store_i64(ring, 1, 0)
+    rt_store_i64(ring, 2, max_entries)
+
+pub op cmd_ring_push(ring: i64, opcode: i64, arg0: i64, arg1: i64, arg2: i64) -> bool
+    bind count: i64 = rt_load_i64(ring, 1)
+    bind max_n: i64 = rt_load_i64(ring, 2)
+    when count >= max_n
+        give false
+    bind data: i64 = rt_load_i64(ring, 0)
+    bind base: i64 = count * 4
+    rt_store_i64(data, base + 0, opcode)
+    rt_store_i64(data, base + 1, arg0)
+    rt_store_i64(data, base + 2, arg1)
+    rt_store_i64(data, base + 3, arg2)
+    rt_store_i64(ring, 1, count + 1)
+    give true
+
+pub op cmd_ring_count(ring: i64) -> i64
+    give rt_load_i64(ring, 1)
+
+pub op cmd_ring_clear(ring: i64) -> ()
+    rt_store_i64(ring, 1, 0)
+
+pub op cmd_emit_canvas_blit(ring: i64, fb_ptr: i64, width: i64, height: i64) -> bool
+    give cmd_ring_push(ring, CMD_CANVAS_BLIT, fb_ptr, width, height)
+
+pub op cmd_emit_webgpu_submit(ring: i64, cmd_buf_ptr: i64, byte_len: i64) -> bool
+    give cmd_ring_push(ring, CMD_WEBGPU_SUBMIT, cmd_buf_ptr, byte_len, 0)
+
+pub op cmd_emit_fetch_get(ring: i64, url_ptr: i64, url_len: i64, req_id: i64) -> bool
+    give cmd_ring_push(ring, CMD_FETCH_GET, url_ptr, url_len, req_id)
+
+pub op cmd_emit_dom_text(ring: i64, elem_id: i64, text_ptr: i64, text_len: i64) -> bool
+    give cmd_ring_push(ring, CMD_DOM_SET_TEXT, elem_id, text_ptr, text_len)
+
 -- Packs 8-bit RGBA channels into a single little-endian pixel word compatible with Canvas ImageData
 pub op pack_rgba_u32(r: i64, g: i64, b: i64, a: i64) -> i64
     bind cr: i64 = r & 255
@@ -64,4 +127,7 @@ pub op dequantize_cm(q: i64) -> f64
 
 -- Checks whether an HTML/browser event tag indicates user pointer input
 pub op is_pointer_event(tag: i64) -> bool
-    give tag == 1 or tag == 2 or tag == 3
+    give tag == EVT_POINTER_DOWN or tag == EVT_POINTER_MOVE or tag == EVT_POINTER_UP
+
+pub op is_key_event(tag: i64) -> bool
+    give tag == EVT_KEY_DOWN or tag == EVT_KEY_UP
