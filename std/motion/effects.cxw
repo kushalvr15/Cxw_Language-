@@ -1,0 +1,280 @@
+-- CXW Motion & Effects Library — Particles, VFX & UI Micro-Interactions (std.motion.effects)
+-- Zero-allocation runtime effects for 60/120fps Mobile, Desktop, Web & Games:
+--   * Pooled 3D Particle System (bursts, directional cones, gravity, drag, size/alpha-over-life)
+--   * VFX Presets: sparks, smoke puff, nitro flame, rain streak, confetti/coin celebration, click burst
+--   * Trauma-based Screen Shake (smooth pseudo-noise * trauma^2, offset + roll)
+--   * Hitstop / Freeze-Frame impact timer, Chromatic Aberration pulse, Damage/Flash Vignette
+--   * UI Micro-Interactions: Material click Ripple, Skeleton Shimmer sweep, Glow Halo falloff,
+--     3D Hover Parallax Card Tilt, Radial Shockwave Ring & Number Counter Pop
+unit std.motion.effects
+
+use std.game3d.math3d
+use std.motion.easing
+
+-- Particle preset IDs
+pub const FX_SPARKS: i64 = 0
+pub const FX_SMOKE: i64 = 1
+pub const FX_NITRO_FLAME: i64 = 2
+pub const FX_RAIN: i64 = 3
+pub const FX_CONFETTI: i64 = 4
+pub const FX_UI_BURST: i64 = 5
+
+-- Particle Pool header (4 x i64 = 32B):
+--   [0] max_cap   [1] alive_count   [2] rng_state   [3] data (f64[max_cap*12])
+-- Per-particle stride (12 x f64):
+--   0:px 1:py 2:pz   3:vx 4:vy 5:vz   6:age 7:life   8:size0 9:size1   10:grav_scale 11:drag
+
+pub op fx_particles_new(capacity: i64, seed: i64) -> i64
+    var max_cap: i64 = capacity
+    when max_cap < 16
+        max_cap = 16
+    bind ps: i64 = rt_heap_alloc(32)
+    rt_store_i64(ps, 0, max_cap)
+    rt_store_i64(ps, 1, 0)
+    var s: i64 = seed
+    when s == 0
+        s = 1337
+    rt_store_i64(ps, 2, s)
+    rt_store_i64(ps, 3, math3d.fbuf_new(max_cap * 12))
+    give ps
+
+op rand_f01(ps: i64) -> f64
+    var s: i64 = rt_load_i64(ps, 2)
+    s = s ^ (s << 13)
+    s = s ^ (s >> 7)
+    s = s ^ (s << 17)
+    when s < 0
+        s = -s
+    rt_store_i64(ps, 2, s)
+    give ((s % 10000) as f64) / 10000.0
+
+pub op fx_particles_alive(ps: i64) -> i64
+    give rt_load_i64(ps, 1)
+
+-- Spawns one particle into the pool (returns false if pool is full).
+-- pos (f64[3]), vel (f64[3]), params (f64[5]: life, size0, size1, grav_scale, drag)
+pub op fx_spawn_one(ps: i64, pos: i64, vel: i64, params: i64) -> bool
+    bind alive: i64 = rt_load_i64(ps, 1)
+    when alive >= rt_load_i64(ps, 0)
+        give false
+    bind d: i64 = rt_load_i64(ps, 3)
+    bind o: i64 = alive * 12
+    rt_store_f64(d, o + 0, rt_load_f64(pos, 0))
+    rt_store_f64(d, o + 1, rt_load_f64(pos, 1))
+    rt_store_f64(d, o + 2, rt_load_f64(pos, 2))
+    rt_store_f64(d, o + 3, rt_load_f64(vel, 0))
+    rt_store_f64(d, o + 4, rt_load_f64(vel, 1))
+    rt_store_f64(d, o + 5, rt_load_f64(vel, 2))
+    rt_store_f64(d, o + 6, 0.0)
+    rt_store_f64(d, o + 7, math3d.max_f64(0.05, rt_load_f64(params, 0)))
+    rt_store_f64(d, o + 8, rt_load_f64(params, 1))
+    rt_store_f64(d, o + 9, rt_load_f64(params, 2))
+    rt_store_f64(d, o + 10, rt_load_f64(params, 3))
+    rt_store_f64(d, o + 11, rt_load_f64(params, 4))
+    rt_store_i64(ps, 1, alive + 1)
+    give true
+
+-- Emits a themed VFX burst (zero heap allocations during loop!).
+pub op fx_emit_preset(ps: i64, preset_id: i64, ox: f64, oy: f64, oz: f64, count: i64) -> i64
+    var pos: i64 = math3d.vec3_new(ox, oy, oz)
+    var vel: i64 = math3d.vec3_zero()
+    var par: i64 = math3d.fbuf_new(5)
+    var spawned: i64 = 0
+    var i: i64 = 0
+    loop while i < count
+        bind rx: f64 = rand_f01(ps) * 2.0 - 1.0
+        bind ry: f64 = rand_f01(ps)
+        bind rz: f64 = rand_f01(ps) * 2.0 - 1.0
+        when preset_id == FX_SPARKS
+            rt_store_f64(vel, 0, rx * 6.5)
+            rt_store_f64(vel, 1, 2.0 + ry * 5.0)
+            rt_store_f64(vel, 2, rz * 6.5)
+            rt_store_f64(par, 0, 0.25 + ry * 0.35)
+            rt_store_f64(par, 1, 0.04)
+            rt_store_f64(par, 2, 0.005)
+            rt_store_f64(par, 3, 1.4)
+            rt_store_f64(par, 4, 1.8)
+        else when preset_id == FX_SMOKE
+            rt_store_f64(vel, 0, rx * 0.8)
+            rt_store_f64(vel, 1, 0.8 + ry * 1.4)
+            rt_store_f64(vel, 2, rz * 0.8)
+            rt_store_f64(par, 0, 1.1 + ry * 0.9)
+            rt_store_f64(par, 1, 0.22)
+            rt_store_f64(par, 2, 0.85)
+            rt_store_f64(par, 3, -0.08)
+            rt_store_f64(par, 4, 2.2)
+        else when preset_id == FX_NITRO_FLAME
+            rt_store_f64(vel, 0, rx * 0.45)
+            rt_store_f64(vel, 1, ry * 0.45)
+            rt_store_f64(vel, 2, -6.5 - ry * 3.5)
+            rt_store_f64(par, 0, 0.14 + ry * 0.12)
+            rt_store_f64(par, 1, 0.14)
+            rt_store_f64(par, 2, 0.02)
+            rt_store_f64(par, 3, -0.15)
+            rt_store_f64(par, 4, 2.6)
+        else when preset_id == FX_RAIN
+            rt_store_f64(vel, 0, -0.8)
+            rt_store_f64(vel, 1, -11.5 - ry * 3.0)
+            rt_store_f64(vel, 2, 0.4)
+            rt_store_f64(par, 0, 0.7 + ry * 0.4)
+            rt_store_f64(par, 1, 0.02)
+            rt_store_f64(par, 2, 0.02)
+            rt_store_f64(par, 3, 0.15)
+            rt_store_f64(par, 4, 0.1)
+        else when preset_id == FX_CONFETTI
+            rt_store_f64(vel, 0, rx * 4.2)
+            rt_store_f64(vel, 1, 3.5 + ry * 4.5)
+            rt_store_f64(vel, 2, rz * 4.2)
+            rt_store_f64(par, 0, 1.4 + ry * 0.8)
+            rt_store_f64(par, 1, 0.09)
+            rt_store_f64(par, 2, 0.06)
+            rt_store_f64(par, 3, 0.45)
+            rt_store_f64(par, 4, 2.8)
+        else
+            -- FX_UI_BURST
+            rt_store_f64(vel, 0, rx * 140.0)
+            rt_store_f64(vel, 1, (ry * 2.0 - 1.0) * 140.0)
+            rt_store_f64(vel, 2, 0.0)
+            rt_store_f64(par, 0, 0.35 + ry * 0.25)
+            rt_store_f64(par, 1, 6.0)
+            rt_store_f64(par, 2, 0.0)
+            rt_store_f64(par, 3, 0.0)
+            rt_store_f64(par, 4, 4.5)
+        when fx_spawn_one(ps, pos, vel, par)
+            spawned += 1
+        i += 1
+    math3d.vec3_free(pos)
+    math3d.vec3_free(vel)
+    math3d.fbuf_free(par)
+    give spawned
+
+-- Steps all alive particles with swap-remove compaction (O(1) removal, zero GC/alloc).
+pub op fx_particles_step(ps: i64, dt: f64, wind_x: f64) -> i64
+    var alive: i64 = rt_load_i64(ps, 1)
+    bind d: i64 = rt_load_i64(ps, 3)
+    var i: i64 = 0
+    loop while i < alive
+        bind o: i64 = i * 12
+        bind age: f64 = rt_load_f64(d, o + 6) + dt
+        bind life: f64 = rt_load_f64(d, o + 7)
+        when age >= life
+            -- Swap with last alive particle
+            alive -= 1
+            when i < alive
+                bind lo: i64 = alive * 12
+                var k: i64 = 0
+                loop while k < 12
+                    rt_store_f64(d, o + k, rt_load_f64(d, lo + k))
+                    k += 1
+        else
+            bind grav: f64 = rt_load_f64(d, o + 10)
+            bind drag: f64 = rt_load_f64(d, o + 11)
+            bind damp: f64 = math3d.exp_f64(-drag * dt)
+            var vx: f64 = (rt_load_f64(d, o + 3) + wind_x * dt) * damp
+            var vy: f64 = (rt_load_f64(d, o + 4) - 9.81 * grav * dt) * damp
+            var vz: f64 = rt_load_f64(d, o + 5) * damp
+            rt_store_f64(d, o + 0, rt_load_f64(d, o + 0) + vx * dt)
+            rt_store_f64(d, o + 1, rt_load_f64(d, o + 1) + vy * dt)
+            rt_store_f64(d, o + 2, rt_load_f64(d, o + 2) + vz * dt)
+            rt_store_f64(d, o + 3, vx)
+            rt_store_f64(d, o + 4, vy)
+            rt_store_f64(d, o + 5, vz)
+            rt_store_f64(d, o + 6, age)
+            i += 1
+    rt_store_i64(ps, 1, alive)
+    give alive
+
+pub op fx_particle_size(ps: i64, idx: i64) -> f64
+    bind d: i64 = rt_load_i64(ps, 3)
+    bind o: i64 = idx * 12
+    bind t: f64 = math3d.saturate(rt_load_f64(d, o + 6) / rt_load_f64(d, o + 7))
+    give math3d.lerp(rt_load_f64(d, o + 8), rt_load_f64(d, o + 9), t)
+
+pub op fx_particle_alpha(ps: i64, idx: i64) -> f64
+    bind d: i64 = rt_load_i64(ps, 3)
+    bind o: i64 = idx * 12
+    bind t: f64 = math3d.saturate(rt_load_f64(d, o + 6) / rt_load_f64(d, o + 7))
+    give 1.0 - easing.ease_eval(easing.EASE_IN_QUAD, t)
+
+pub op fx_particles_free(ps: i64) -> ()
+    math3d.fbuf_free(rt_load_i64(ps, 3))
+    rt_heap_free(ps)
+
+-- ── Camera & Impact Juice Effects ──────────────────────────────────────────────
+
+-- Trauma-based screen shake (shake = trauma^2 gives punchy impacts that decay organically!).
+-- out_offset (f64[3]): shake_x, shake_y, roll_rad
+pub op fx_screen_shake(trauma: f64, time_sec: f64, max_offset: f64, max_roll_rad: f64, out_offset: i64) -> ()
+    bind tr: f64 = math3d.saturate(trauma)
+    bind sq: f64 = tr * tr
+    bind sx: f64 = math3d.sin_f64(time_sec * 47.3) * 0.6 + math3d.sin_f64(time_sec * 93.7) * 0.4
+    bind sy: f64 = math3d.cos_f64(time_sec * 53.1) * 0.6 + math3d.sin_f64(time_sec * 81.9) * 0.4
+    bind sr: f64 = math3d.sin_f64(time_sec * 39.2)
+    rt_store_f64(out_offset, 0, sx * sq * max_offset)
+    rt_store_f64(out_offset, 1, sy * sq * max_offset)
+    rt_store_f64(out_offset, 2, sr * sq * max_roll_rad)
+
+pub op fx_trauma_decay(trauma: f64, decay_per_sec: f64, dt: f64) -> f64
+    give math3d.max_f64(0.0, trauma - decay_per_sec * dt)
+
+-- Hitstop / freeze-frame timer: returns true while world simulation should pause for impact punch!
+-- timer_ptr (f64[1])
+pub op fx_hitstop_active(timer_ptr: i64, real_dt: f64) -> bool
+    var t: f64 = rt_load_f64(timer_ptr, 0)
+    when t <= 0.0
+        give false
+    t = math3d.max_f64(0.0, t - real_dt)
+    rt_store_f64(timer_ptr, 0, t)
+    give true
+
+-- Chromatic aberration radial RGB split strength from impact trauma
+pub op fx_chromatic_aberration(trauma: f64, max_shift_px: f64) -> f64
+    bind tr: f64 = math3d.saturate(trauma)
+    give tr * tr * max_shift_px
+
+-- Damage / hit / nitro flash vignette intensity [0..1]
+pub op fx_vignette_pulse(uv_x: f64, uv_y: f64, pulse_strength: f64) -> f64
+    bind dx: f64 = uv_x - 0.5
+    bind dy: f64 = uv_y - 0.5
+    bind dist: f64 = math3d.sqrt_f64(dx * dx + dy * dy) * 1.41421
+    give math3d.saturate(math3d.smoothstep(0.35, 1.0, dist) * pulse_strength)
+
+-- ── UI Micro-Interaction Effects ───────────────────────────────────────────────
+
+-- Material click ripple: out_rr (f64[2]): radius, alpha
+pub op fx_ripple_eval(progress: f64, max_radius: f64, out_rr: i64) -> ()
+    bind t: f64 = math3d.saturate(progress)
+    rt_store_f64(out_rr, 0, easing.ease_eval(easing.EASE_OUT_CUBIC, t) * max_radius)
+    rt_store_f64(out_rr, 1, (1.0 - t) * 0.35)
+
+-- Skeleton loading shimmer sweep intensity at horizontal uv [0..1]
+pub op fx_shimmer_band(uv_x: f64, time_sec: f64, speed: f64) -> f64
+    bind center: f64 = math3d.fract(time_sec * speed) * 1.6 - 0.3
+    bind d: f64 = math3d.abs_f64(uv_x - center)
+    give math3d.saturate(1.0 - d / 0.22)
+
+-- Smooth radial glow/bloom halo falloff for neon buttons, headlights & badges
+pub op fx_glow_falloff(dist_px: f64, radius_px: f64, intensity: f64) -> f64
+    bind r: f64 = math3d.max_f64(1.0, radius_px)
+    bind x: f64 = math3d.max_f64(0.0, dist_px) / r
+    give intensity / (1.0 + x * x * 4.0)
+
+-- 3D hover parallax card tilt (Apple TV / Stripe / Linear glossy card effect!).
+-- norm_x, norm_y in [-1..1] relative to card center. out_angles (f64[2]): pitch_deg, yaw_deg
+pub op fx_parallax_tilt(norm_x: f64, norm_y: f64, max_deg: f64, out_angles: i64) -> ()
+    bind nx: f64 = math3d.clamp_f64(norm_x, -1.0, 1.0)
+    bind ny: f64 = math3d.clamp_f64(norm_y, -1.0, 1.0)
+    rt_store_f64(out_angles, 0, -ny * max_deg)
+    rt_store_f64(out_angles, 1, nx * max_deg)
+
+-- Expanding radial shockwave ring intensity at distance d from center
+pub op fx_shockwave_ring(dist: f64, ring_radius: f64, thickness: f64) -> f64
+    bind d: f64 = math3d.abs_f64(dist - ring_radius)
+    bind th: f64 = math3d.max_f64(0.001, thickness)
+    bind w: f64 = math3d.saturate(1.0 - d / th)
+    give w * w
+
+-- Elastic pop scale curve for score / coin / badge counter updates (starts 1.0, pops up, settles 1.0)
+pub op fx_counter_pop_scale(progress: f64, peak_extra: f64) -> f64
+    bind t: f64 = math3d.saturate(progress)
+    give 1.0 + math3d.sin_f64(t * math3d.pi()) * peak_extra * (1.0 - t * 0.5)

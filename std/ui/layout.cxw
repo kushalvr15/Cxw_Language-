@@ -1,0 +1,243 @@
+-- CXW UI/UX Responsive Layout Engine (std.ui.layout)
+-- Zero-dependency Flexbox, 2D Grid, Breakpoints, Safe-Area Insets, & Scroll Physics:
+--   * Flex Row & Column solver (justify, align, gap, padding, flex-grow distribution)
+--   * 2D Grid cell solver (columns, row/col span, gap, aspect-ratio box fit)
+--   * Responsive breakpoint classification (Compact Phone, Medium Tablet, Expanded Desktop, Large)
+--   * Safe-area inset solver (iOS notch / Dynamic Island / Android gesture bar)
+--   * Smooth scroll momentum with rubber-band overscroll & scrollbar thumb calculation
+unit std.ui.layout
+
+use std.game3d.math3d
+
+-- Main-axis alignment (justify-content)
+pub const JUSTIFY_START: i64 = 0
+pub const JUSTIFY_CENTER: i64 = 1
+pub const JUSTIFY_END: i64 = 2
+pub const JUSTIFY_SPACE_BETWEEN: i64 = 3
+pub const JUSTIFY_SPACE_AROUND: i64 = 4
+pub const JUSTIFY_SPACE_EVENLY: i64 = 5
+
+-- Cross-axis alignment (align-items)
+pub const ALIGN_START: i64 = 0
+pub const ALIGN_CENTER: i64 = 1
+pub const ALIGN_END: i64 = 2
+pub const ALIGN_STRETCH: i64 = 3
+
+-- Responsive window breakpoints (Material 3 / modern web standard)
+pub const BP_COMPACT: i64 = 0     -- < 600px (phones)
+pub const BP_MEDIUM: i64 = 1      -- 600..839px (foldables / small tablets)
+pub const BP_EXPANDED: i64 = 2    -- 840..1199px (tablets / laptops)
+pub const BP_LARGE: i64 = 3       -- >= 1200px (desktop / ultrawide)
+
+pub op breakpoint_class(width_px: f64) -> i64
+    when width_px < 600.0
+        give BP_COMPACT
+    else when width_px < 840.0
+        give BP_MEDIUM
+    else when width_px < 1200.0
+        give BP_EXPANDED
+    give BP_LARGE
+
+pub op responsive_columns(width_px: f64) -> i64
+    bind bp: i64 = breakpoint_class(width_px)
+    when bp == BP_COMPACT
+        give 4
+    else when bp == BP_MEDIUM
+        give 8
+    give 12
+
+-- Applies safe-area insets to a screen rect. out_rect (f64[4]): x, y, w, h
+pub op apply_safe_area(sw: f64, sh: f64, top: f64, right: f64, bottom: f64, left: f64, out_rect: i64) -> ()
+    rt_store_f64(out_rect, 0, math3d.max_f64(0.0, left))
+    rt_store_f64(out_rect, 1, math3d.max_f64(0.0, top))
+    rt_store_f64(out_rect, 2, math3d.max_f64(0.0, sw - left - right))
+    rt_store_f64(out_rect, 3, math3d.max_f64(0.0, sh - top - bottom))
+
+-- Solves a horizontal Flexbox Row of `count` items.
+-- container (f64[6]): [0]=x, [1]=y, [2]=w, [3]=h, [4]=pad, [5]=gap
+-- item_sizes (f64[count*3]): base_w, base_h, flex_grow
+-- out_rects (f64[count*4]): x, y, w, h
+pub op layout_flex_row(container: i64, item_sizes: i64, count: i64, justify: i64, align: i64, out_rects: i64) -> ()
+    when count <= 0
+        give
+    bind pad: f64 = rt_load_f64(container, 4)
+    bind gap: f64 = rt_load_f64(container, 5)
+    bind inner_x: f64 = rt_load_f64(container, 0) + pad
+    bind inner_y: f64 = rt_load_f64(container, 1) + pad
+    bind inner_w: f64 = math3d.max_f64(0.0, rt_load_f64(container, 2) - pad * 2.0)
+    bind inner_h: f64 = math3d.max_f64(0.0, rt_load_f64(container, 3) - pad * 2.0)
+
+    var total_base: f64 = 0.0
+    var total_grow: f64 = 0.0
+    var i: i64 = 0
+    loop while i < count
+        total_base = total_base + rt_load_f64(item_sizes, i * 3 + 0)
+        total_grow = total_grow + math3d.max_f64(0.0, rt_load_f64(item_sizes, i * 3 + 2))
+        i += 1
+    bind total_gaps: f64 = gap * ((count - 1) as f64)
+    bind free_space: f64 = math3d.max_f64(0.0, inner_w - total_base - total_gaps)
+
+    var cursor_x: f64 = inner_x
+    var step_gap: f64 = gap
+    when total_grow <= 0.0001
+        when justify == JUSTIFY_CENTER
+            cursor_x = inner_x + free_space * 0.5
+        else when justify == JUSTIFY_END
+            cursor_x = inner_x + free_space
+        else when justify == JUSTIFY_SPACE_BETWEEN
+            when count > 1
+                step_gap = gap + free_space / ((count - 1) as f64)
+        else when justify == JUSTIFY_SPACE_AROUND
+            bind pad_a: f64 = free_space / (count as f64)
+            cursor_x = inner_x + pad_a * 0.5
+            step_gap = gap + pad_a
+        else when justify == JUSTIFY_SPACE_EVENLY
+            bind pad_e: f64 = free_space / ((count + 1) as f64)
+            cursor_x = inner_x + pad_e
+            step_gap = gap + pad_e
+
+    i = 0
+    loop while i < count
+        var iw: f64 = rt_load_f64(item_sizes, i * 3 + 0)
+        var ih: f64 = rt_load_f64(item_sizes, i * 3 + 1)
+        bind grow: f64 = math3d.max_f64(0.0, rt_load_f64(item_sizes, i * 3 + 2))
+        when total_grow > 0.0001
+            iw = iw + free_space * (grow / total_grow)
+        var iy: f64 = inner_y
+        when align == ALIGN_CENTER
+            iy = inner_y + (inner_h - ih) * 0.5
+        else when align == ALIGN_END
+            iy = inner_y + (inner_h - ih)
+        else when align == ALIGN_STRETCH
+            ih = inner_h
+        rt_store_f64(out_rects, i * 4 + 0, cursor_x)
+        rt_store_f64(out_rects, i * 4 + 1, iy)
+        rt_store_f64(out_rects, i * 4 + 2, iw)
+        rt_store_f64(out_rects, i * 4 + 3, ih)
+        cursor_x = cursor_x + iw + step_gap
+        i += 1
+
+-- Solves a vertical Flexbox Column of `count` items.
+-- item_sizes (f64[count*3]): base_w, base_h, flex_grow
+pub op layout_flex_column(container: i64, item_sizes: i64, count: i64, justify: i64, align: i64, out_rects: i64) -> ()
+    when count <= 0
+        give
+    bind pad: f64 = rt_load_f64(container, 4)
+    bind gap: f64 = rt_load_f64(container, 5)
+    bind inner_x: f64 = rt_load_f64(container, 0) + pad
+    bind inner_y: f64 = rt_load_f64(container, 1) + pad
+    bind inner_w: f64 = math3d.max_f64(0.0, rt_load_f64(container, 2) - pad * 2.0)
+    bind inner_h: f64 = math3d.max_f64(0.0, rt_load_f64(container, 3) - pad * 2.0)
+
+    var total_base: f64 = 0.0
+    var total_grow: f64 = 0.0
+    var i: i64 = 0
+    loop while i < count
+        total_base = total_base + rt_load_f64(item_sizes, i * 3 + 1)
+        total_grow = total_grow + math3d.max_f64(0.0, rt_load_f64(item_sizes, i * 3 + 2))
+        i += 1
+    bind total_gaps: f64 = gap * ((count - 1) as f64)
+    bind free_space: f64 = math3d.max_f64(0.0, inner_h - total_base - total_gaps)
+
+    var cursor_y: f64 = inner_y
+    var step_gap: f64 = gap
+    when total_grow <= 0.0001
+        when justify == JUSTIFY_CENTER
+            cursor_y = inner_y + free_space * 0.5
+        else when justify == JUSTIFY_END
+            cursor_y = inner_y + free_space
+        else when justify == JUSTIFY_SPACE_BETWEEN
+            when count > 1
+                step_gap = gap + free_space / ((count - 1) as f64)
+        else when justify == JUSTIFY_SPACE_AROUND
+            bind pad_a: f64 = free_space / (count as f64)
+            cursor_y = inner_y + pad_a * 0.5
+            step_gap = gap + pad_a
+        else when justify == JUSTIFY_SPACE_EVENLY
+            bind pad_e: f64 = free_space / ((count + 1) as f64)
+            cursor_y = inner_y + pad_e
+            step_gap = gap + pad_e
+
+    i = 0
+    loop while i < count
+        var iw: f64 = rt_load_f64(item_sizes, i * 3 + 0)
+        var ih: f64 = rt_load_f64(item_sizes, i * 3 + 1)
+        bind grow: f64 = math3d.max_f64(0.0, rt_load_f64(item_sizes, i * 3 + 2))
+        when total_grow > 0.0001
+            ih = ih + free_space * (grow / total_grow)
+        var ix: f64 = inner_x
+        when align == ALIGN_CENTER
+            ix = inner_x + (inner_w - iw) * 0.5
+        else when align == ALIGN_END
+            ix = inner_x + (inner_w - iw)
+        else when align == ALIGN_STRETCH
+            iw = inner_w
+        rt_store_f64(out_rects, i * 4 + 0, ix)
+        rt_store_f64(out_rects, i * 4 + 1, cursor_y)
+        rt_store_f64(out_rects, i * 4 + 2, iw)
+        rt_store_f64(out_rects, i * 4 + 3, ih)
+        cursor_y = cursor_y + ih + step_gap
+        i += 1
+
+-- 2D Grid cell solver.
+-- grid_cfg (f64[6]): origin_x, origin_y, total_w, gap, row_h, pad
+-- cell_spec (i64[4]): col, row, col_span, row_span
+pub op layout_grid_cell(grid_cfg: i64, cols: i64, cell_spec: i64, out_rect: i64) -> ()
+    when cols <= 0
+        give
+    bind ox: f64 = rt_load_f64(grid_cfg, 0)
+    bind oy: f64 = rt_load_f64(grid_cfg, 1)
+    bind tw: f64 = rt_load_f64(grid_cfg, 2)
+    bind gap: f64 = rt_load_f64(grid_cfg, 3)
+    bind row_h: f64 = rt_load_f64(grid_cfg, 4)
+    bind pad: f64 = rt_load_f64(grid_cfg, 5)
+    bind col: i64 = rt_load_i64(cell_spec, 0)
+    bind row: i64 = rt_load_i64(cell_spec, 1)
+    var cspan: i64 = rt_load_i64(cell_spec, 2)
+    when cspan < 1
+        cspan = 1
+    var rspan: i64 = rt_load_i64(cell_spec, 3)
+    when rspan < 1
+        rspan = 1
+    bind avail_w: f64 = math3d.max_f64(0.0, tw - pad * 2.0 - gap * ((cols - 1) as f64))
+    bind col_w: f64 = avail_w / (cols as f64)
+    rt_store_f64(out_rect, 0, ox + pad + (col as f64) * (col_w + gap))
+    rt_store_f64(out_rect, 1, oy + pad + (row as f64) * (row_h + gap))
+    rt_store_f64(out_rect, 2, col_w * (cspan as f64) + gap * ((cspan - 1) as f64))
+    rt_store_f64(out_rect, 3, row_h * (rspan as f64) + gap * ((rspan - 1) as f64))
+
+-- Scroll momentum physics with smooth friction decay & rubber-band overscroll bounce.
+-- state (f64[2]): [0]=offset, [1]=velocity
+pub op scroll_momentum_step(state: i64, max_scroll: f64, dt: f64) -> f64
+    var off: f64 = rt_load_f64(state, 0)
+    var vel: f64 = rt_load_f64(state, 1)
+    bind clamped_max: f64 = math3d.max_f64(0.0, max_scroll)
+    off = off + vel * dt
+    -- Exponential inertial friction (feels like iOS UIScrollView!)
+    vel = vel * math3d.exp_f64(-4.5 * dt)
+    -- Rubber-band spring back past bounds
+    when off < 0.0
+        off = math3d.damp(off, 0.0, 14.0, dt)
+        vel = vel * 0.65
+    else when off > clamped_max
+        off = math3d.damp(off, clamped_max, 14.0, dt)
+        vel = vel * 0.65
+    when math3d.abs_f64(vel) < 0.5
+        vel = 0.0
+    rt_store_f64(state, 0, off)
+    rt_store_f64(state, 1, vel)
+    give off
+
+-- Scrollbar thumb position & size in viewport coordinates. out_thumb (f64[2]): y, h
+pub op scroll_thumb(scroll_off: f64, content_h: f64, viewport_h: f64, out_thumb: i64) -> bool
+    when content_h <= viewport_h or content_h <= 1.0
+        rt_store_f64(out_thumb, 0, 0.0)
+        rt_store_f64(out_thumb, 1, 0.0)
+        give false
+    bind ratio: f64 = viewport_h / content_h
+    bind thumb_h: f64 = math3d.max_f64(24.0, viewport_h * ratio)
+    bind max_scroll: f64 = content_h - viewport_h
+    bind t: f64 = math3d.saturate(scroll_off / max_scroll)
+    rt_store_f64(out_thumb, 0, t * (viewport_h - thumb_h))
+    rt_store_f64(out_thumb, 1, thumb_h)
+    give true

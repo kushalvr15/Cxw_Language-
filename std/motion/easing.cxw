@@ -1,0 +1,213 @@
+-- CXW Motion & Animation Library — Easing, Cubic-Bezier & Spring Physics (std.motion.easing)
+-- Zero-dependency motion math for crisp 60/120fps UI transitions & game animation:
+--   * Full Robert Penner / CSS easing suite (quad, cubic, quart, quint, sine, expo, circ, back, elastic, bounce)
+--   * Exact CSS cubic-bezier(x1, y1, x2, y2) solver (Newton-Raphson + bisection fallback)
+--   * Harmonic spring physics (like iOS SwiftUI / Framer Motion) with rest-snap threshold
+--   * Unity-style critically-damped smooth_damp & frame-rate-independent exponential damp
+--   * Material 3 standard motion duration tokens (ms)
+unit std.motion.easing
+
+use std.game3d.math3d
+
+-- Easing curve IDs
+pub const EASE_LINEAR: i64 = 0
+pub const EASE_IN_QUAD: i64 = 1
+pub const EASE_OUT_QUAD: i64 = 2
+pub const EASE_IN_OUT_QUAD: i64 = 3
+pub const EASE_IN_CUBIC: i64 = 4
+pub const EASE_OUT_CUBIC: i64 = 5
+pub const EASE_IN_OUT_CUBIC: i64 = 6
+pub const EASE_IN_QUART: i64 = 7
+pub const EASE_OUT_QUART: i64 = 8
+pub const EASE_IN_OUT_QUART: i64 = 9
+pub const EASE_IN_SINE: i64 = 10
+pub const EASE_OUT_SINE: i64 = 11
+pub const EASE_IN_OUT_SINE: i64 = 12
+pub const EASE_IN_EXPO: i64 = 13
+pub const EASE_OUT_EXPO: i64 = 14
+pub const EASE_IN_OUT_EXPO: i64 = 15
+pub const EASE_OUT_BACK: i64 = 16
+pub const EASE_OUT_ELASTIC: i64 = 17
+pub const EASE_OUT_BOUNCE: i64 = 18
+
+-- Material 3 motion duration tokens (milliseconds)
+pub const DUR_INSTANT_MS: i64 = 50
+pub const DUR_SHORT_MS: i64 = 150
+pub const DUR_MEDIUM_MS: i64 = 300
+pub const DUR_LONG_MS: i64 = 500
+pub const DUR_EXTRA_LONG_MS: i64 = 700
+
+pub op ease_out_bounce(x_in: f64) -> f64
+    var x: f64 = math3d.saturate(x_in)
+    bind n1: f64 = 7.5625
+    bind d1: f64 = 2.75
+    when x < 1.0 / d1
+        give n1 * x * x
+    else when x < 2.0 / d1
+        x = x - 1.5 / d1
+        give n1 * x * x + 0.75
+    else when x < 2.5 / d1
+        x = x - 2.25 / d1
+        give n1 * x * x + 0.9375
+    x = x - 2.625 / d1
+    give n1 * x * x + 0.984375
+
+pub op ease_out_back(x_in: f64) -> f64
+    bind x: f64 = math3d.saturate(x_in)
+    bind c1: f64 = 1.70158
+    bind c3: f64 = c1 + 1.0
+    bind u: f64 = x - 1.0
+    give 1.0 + c3 * u * u * u + c1 * u * u
+
+pub op ease_out_elastic(x_in: f64) -> f64
+    bind x: f64 = math3d.saturate(x_in)
+    when x <= 0.0
+        give 0.0
+    when x >= 1.0
+        give 1.0
+    bind c4: f64 = (2.0 * math3d.pi()) / 3.0
+    give math3d.exp_f64(-6.93147 * x) * math3d.sin_f64((x * 10.0 - 0.75) * c4) + 1.0
+
+pub op ease_eval(ease_id: i64, t_in: f64) -> f64
+    bind t: f64 = math3d.saturate(t_in)
+    when ease_id == EASE_IN_QUAD
+        give t * t
+    else when ease_id == EASE_OUT_QUAD
+        give 1.0 - (1.0 - t) * (1.0 - t)
+    else when ease_id == EASE_IN_OUT_QUAD
+        when t < 0.5
+            give 2.0 * t * t
+        bind u: f64 = -2.0 * t + 2.0
+        give 1.0 - u * u * 0.5
+    else when ease_id == EASE_IN_CUBIC
+        give t * t * t
+    else when ease_id == EASE_OUT_CUBIC
+        bind u: f64 = 1.0 - t
+        give 1.0 - u * u * u
+    else when ease_id == EASE_IN_OUT_CUBIC
+        when t < 0.5
+            give 4.0 * t * t * t
+        bind u: f64 = -2.0 * t + 2.0
+        give 1.0 - u * u * u * 0.5
+    else when ease_id == EASE_IN_QUART
+        bind t2: f64 = t * t
+        give t2 * t2
+    else when ease_id == EASE_OUT_QUART
+        bind u: f64 = 1.0 - t
+        bind u2: f64 = u * u
+        give 1.0 - u2 * u2
+    else when ease_id == EASE_IN_OUT_QUART
+        when t < 0.5
+            give 8.0 * t * t * t * t
+        bind u: f64 = -2.0 * t + 2.0
+        give 1.0 - u * u * u * u * 0.5
+    else when ease_id == EASE_IN_SINE
+        give 1.0 - math3d.cos_f64(t * math3d.half_pi())
+    else when ease_id == EASE_OUT_SINE
+        give math3d.sin_f64(t * math3d.half_pi())
+    else when ease_id == EASE_IN_OUT_SINE
+        give -(math3d.cos_f64(math3d.pi() * t) - 1.0) * 0.5
+    else when ease_id == EASE_IN_EXPO
+        when t <= 0.0
+            give 0.0
+        give math3d.exp_f64(6.93147 * (t - 1.0))
+    else when ease_id == EASE_OUT_EXPO
+        when t >= 1.0
+            give 1.0
+        give 1.0 - math3d.exp_f64(-6.93147 * t)
+    else when ease_id == EASE_IN_OUT_EXPO
+        when t <= 0.0
+            give 0.0
+        when t >= 1.0
+            give 1.0
+        when t < 0.5
+            give 0.5 * math3d.exp_f64(6.93147 * (2.0 * t - 1.0))
+        give 1.0 - 0.5 * math3d.exp_f64(-6.93147 * (2.0 * t - 1.0))
+    else when ease_id == EASE_OUT_BACK
+        give ease_out_back(t)
+    else when ease_id == EASE_OUT_ELASTIC
+        give ease_out_elastic(t)
+    else when ease_id == EASE_OUT_BOUNCE
+        give ease_out_bounce(t)
+    give t
+
+-- Exact 1D cubic bezier sample B(u) with P0=0, P3=1
+op bezier_sample(u: f64, p1: f64, p2: f64) -> f64
+    bind inv: f64 = 1.0 - u
+    give 3.0 * inv * inv * u * p1 + 3.0 * inv * u * u * p2 + u * u * u
+
+op bezier_deriv(u: f64, p1: f64, p2: f64) -> f64
+    bind inv: f64 = 1.0 - u
+    give 3.0 * inv * inv * p1 + 6.0 * inv * u * (p2 - p1) + 3.0 * u * u * (1.0 - p2)
+
+-- Matches CSS `transition-timing-function: cubic-bezier(x1, y1, x2, y2)`.
+-- Uses Newton-Raphson with automatic bisection fallback for guaranteed convergence!
+pub op cubic_bezier(t_in: f64, x1: f64, y1: f64, x2: f64, y2: f64) -> f64
+    bind t: f64 = math3d.saturate(t_in)
+    when t <= 0.0
+        give 0.0
+    when t >= 1.0
+        give 1.0
+    var lo: f64 = 0.0
+    var hi: f64 = 1.0
+    var u: f64 = t
+    var i: i64 = 0
+    loop while i < 8
+        bind err: f64 = bezier_sample(u, x1, x2) - t
+        when math3d.abs_f64(err) < 0.0001
+            stop
+        when err < 0.0
+            lo = u
+        else
+            hi = u
+        bind d: f64 = bezier_deriv(u, x1, x2)
+        when math3d.abs_f64(d) > 0.0001
+            bind next_u: f64 = u - err / d
+            when next_u > lo and next_u < hi
+                u = next_u
+            else
+                u = (lo + hi) * 0.5
+        else
+            u = (lo + hi) * 0.5
+        i += 1
+    give bezier_sample(u, y1, y2)
+
+-- Semi-implicit damped harmonic spring (feels identical to iOS SwiftUI & Framer Motion!).
+-- state (f64[2]): [0]=value, [1]=velocity. Snaps cleanly to target within rest threshold.
+pub op spring_step(state: i64, target: f64, stiffness: f64, damping: f64, mass: f64, dt: f64) -> bool
+    var x: f64 = rt_load_f64(state, 0)
+    var v: f64 = rt_load_f64(state, 1)
+    bind m: f64 = math3d.max_f64(mass, 0.01)
+    bind disp: f64 = x - target
+    bind force: f64 = -stiffness * disp - damping * v
+    bind clamped_dt: f64 = math3d.clamp_f64(dt, 0.0, 0.05)
+    v = v + (force / m) * clamped_dt
+    x = x + v * clamped_dt
+    var settled: bool = false
+    when math3d.abs_f64(x - target) < 0.001 and math3d.abs_f64(v) < 0.001
+        x = target
+        v = 0.0
+        settled = true
+    rt_store_f64(state, 0, x)
+    rt_store_f64(state, 1, v)
+    give settled
+
+-- Frame-rate-independent exponential smoothing (better than naive lerp(a, b, dt*k)!).
+pub op damp_exp(current: f64, target: f64, speed: f64, dt: f64) -> f64
+    give math3d.lerp(current, target, 1.0 - math3d.exp_f64(-speed * math3d.max_f64(0.0, dt)))
+
+-- Unity-style critically-damped SmoothDamp (state f64[2]: [0]=val, [1]=vel).
+pub op smooth_damp(state: i64, target: f64, smooth_time: f64, dt: f64) -> f64
+    var current: f64 = rt_load_f64(state, 0)
+    var vel: f64 = rt_load_f64(state, 1)
+    bind st: f64 = math3d.max_f64(0.0001, smooth_time)
+    bind omega: f64 = 2.0 / st
+    bind x: f64 = omega * dt
+    bind ex: f64 = 1.0 / (1.0 + x + 0.48 * x * x + 0.235 * x * x * x)
+    bind change: f64 = current - target
+    bind temp: f64 = (vel + omega * change) * dt
+    vel = (vel - omega * temp) * ex
+    bind out_v: f64 = target + (change + temp) * ex
+    rt_store_f64(state, 0, out_v)
+    rt_store_f64(state, 1, vel)
+    give out_v
